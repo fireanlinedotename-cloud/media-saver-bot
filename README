@@ -1,0 +1,30 @@
+# media-saver-bot
+
+Telegram-бот: присылаешь ссылку (TikTok, YouTube, VK и другие сайты, которые умеет yt-dlp) и получаешь видео, MP3 или карусель фото.
+
+## Возможности
+
+- `/start`, `/donate`, инлайн-режим `@бот ссылка`
+- TikTok: видео, аудио, карусели фото (через tikwm.com)
+- Остальные сайты: yt-dlp (видео до 720p или MP3)
+- Если файл больше лимита Telegram (50 МБ), видео автоматически сжимается под нужный размер
+
+## Деплой на Render
+
+1. Тип сервиса: **Web Service**, окружение: **Docker** (Dockerfile лежит в корне, в нём ffmpeg и deno).
+2. Переменная окружения `BOT_TOKEN` с токеном от @BotFather.
+3. UptimeRobot пингует адрес сервиса, чтобы он не засыпал (отвечает на GET и HEAD).
+
+## Необязательные настройки
+
+- **cookies для YouTube.** Дата-центровые IP (в том числе Render) YouTube часто блокирует. Добавьте в Render Secret File `cookies.txt` (формат Netscape) или укажите путь в переменной `COOKIES_FILE`.
+- `YTDLP_AUTO_UPDATE=0` отключает автообновление yt-dlp (по умолчанию он обновляется при старте и каждые 12 часов).
+
+## Локальный запуск
+
+Нужны Python 3.10+, ffmpeg и deno.
+
+```
+pip install -r requirements.txt
+BOT_TOKEN=... python main.py
+```
