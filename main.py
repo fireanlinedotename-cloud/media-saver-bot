@@ -331,9 +331,15 @@ def get_tiktok_data(url):
                 headers=headers,
                 timeout=HTTP_TIMEOUT,
             )
-            payload = resp.json()
-        except (requests.RequestException, ValueError) as e:
+        except requests.RequestException as e:
             log.warning("tikwm: ошибка запроса: %s", e)
+            continue
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            snippet = (resp.text or "")[:200].replace("\n", " ")
+            log.warning("tikwm: ответ не JSON (HTTP %s): %s", resp.status_code, snippet)
             continue
 
         if payload.get("code") == 0 and payload.get("data"):
@@ -379,7 +385,10 @@ def send_audio_file(chat_id, path):
 def deliver_tiktok(chat_id, status, url, kind, workdir):
     data = get_tiktok_data(url)
     if not data:
-        raise UserError("❌ Не удалось обработать ссылку TikTok.")
+        # tikwm.com недоступен (часто блокирует серверы хостингов) - пробуем yt-dlp
+        log.info("tikwm не дал данных, пробую yt-dlp для %s", url)
+        deliver_generic(chat_id, status, url, kind, workdir)
+        return
 
     set_status(status, "📥 Загружаю...")
 
