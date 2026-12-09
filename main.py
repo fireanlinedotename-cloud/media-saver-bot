@@ -1,5 +1,7 @@
 import ipaddress
+import glob
 import logging
+import math
 import os
 import re
 import shutil
@@ -44,8 +46,17 @@ TARGET_BYTES = 44 * 1024 * 1024          # к этому размеру подг
 MAX_SOURCE_BYTES = 500 * 1024 * 1024     # больше исходник не скачиваем
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_ALBUM_PHOTOS = 20
-YTDLP_TIMEOUT = 600
+YTDLP_TIMEOUT = 900
 FFMPEG_TIMEOUT = 900
+SPLIT_TIMEOUT = 300
+# Значения можно менять в Render -> Environment, не трогая код
+MAX_DURATION = int(os.getenv("MAX_DURATION", "1800"))                  # дольше 30 минут не скачиваем
+COMPRESS_MAX_SECONDS = int(os.getenv("COMPRESS_MAX_SECONDS", "240"))   # TikTok: сжимаем только ролики до 4 минут
+TARGET_HEIGHT = int(os.getenv("TARGET_HEIGHT", "720"))                 # желаемое качество
+MIN_HEIGHT = int(os.getenv("MIN_HEIGHT", "360"))                       # ниже этого качества не опускаемся
+SPLIT_MAX_MB = int(os.getenv("SPLIT_MAX_MB", "400"))                   # больше этого размера не скачиваем
+FIT_MAX_FILESIZE = "42M"                                               # размер, который отправляем одним файлом
+SPLIT_MAX_FILESIZE = f"{SPLIT_MAX_MB}M"
 HTTP_TIMEOUT = (5, 30)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -59,8 +70,8 @@ COOKIE_CANDIDATES = [
     "cookies.txt",
 ]
 
-# Одновременно выполняем не больше 3 тяжёлых задач (скачивание/ffmpeg)
-heavy_slots = threading.BoundedSemaphore(3)
+# Одновременно выполняем не больше 2 тяжёлых задач (скачивание/ffmpeg), остальные ждут в очереди
+heavy_slots = threading.BoundedSemaphore(int(os.getenv("HEAVY_SLOTS", "2")))
 
 
 class UserError(Exception):
@@ -162,6 +173,8 @@ def run_cmd(cmd, timeout):
 
 def explain_ytdlp_error(stderr):
     text = (stderr or "").lower()
+    if "does not pass filter" in text:
+        return f"❌ Видео длиннее {MAX_DURATION // 60} минут, такое бот не скачивает."
     if "sign in to confirm" in text or "not a bot" in text:
         return "❌ YouTube не отдаёт видео серверу бота. Попробуй другую ссылку или позже."
     if "unsupported url" in text:
@@ -185,7 +198,7 @@ def prepare_cookies(workdir):
     return None
 
 
-def ytdlp_base_cmd(workdir):
+def ytdlp_base_cmd(workdir, max_duration=None):
     cmd = [
         "yt-dlp",
         "--no-playlist",
@@ -193,7 +206,8 @@ def ytdlp_base_cmd(workdir):
         "--restrict-filenames",
         "--socket-timeout", "30",
         "--retries", "3",
-        "--max-filesize", "500M",
+        # "?" после оператора: если длительность неизвестна, ролик не отклоняем
+        "--match-filter", f"duration<=?{max_duration or MAX_DURATION}",
         "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
     ]
     cookies = prepare_cookies(workdir)
@@ -236,13 +250,18 @@ def ensure_fits(path, workdir, on_compress=None):
     duration = probe_duration(path)
     if not duration or duration <= 0:
         raise UserError("❌ Файл больше 50 МБ, и сжать его не получилось.")
+    if duration > COMPRESS_MAX_SECONDS:
+        raise UserError(
+            "❌ Видео длинное и не помещается в 50 МБ (лимит Telegram для ботов). "
+            "Сжимать его на этом сервере слишком долго. Попробуй ролик покороче."
+        )
 
     audio_bps = 96_000
     video_bps = int(TARGET_BYTES * 8 / duration) - audio_bps
-    if video_bps < 120_000:
-        raise UserError("❌ Видео слишком длинное: в 50 МБ (лимит Telegram для ботов) оно не помещается.")
+    if video_bps < 350_000:
+        raise UserError("❌ Видео слишком длинное: в 50 МБ (лимит Telegram для ботов) оно не помещается в нормальном качестве.")
 
-    height = 720 if video_bps >= 1_200_000 else 480 if video_bps >= 500_000 else 360
+    height = 720 if video_bps >= 1_200_000 else 480 if video_bps >= 700_000 else 360
     if on_compress:
         on_compress()
 
@@ -371,9 +390,9 @@ def delete_status(status):
         log.debug("Не удалось удалить статус: %s", e)
 
 
-def send_video_file(chat_id, path):
+def send_video_file(chat_id, path, caption=None):
     with open(path, "rb") as f:
-        bot.send_video(chat_id, f, supports_streaming=True, timeout=300)
+        bot.send_video(chat_id, f, caption=caption, supports_streaming=True, timeout=300)
 
 
 def send_audio_file(chat_id, path):
@@ -428,41 +447,145 @@ def deliver_tiktok(chat_id, status, url, kind, workdir):
     send_video_file(chat_id, path)
 
 
+def run_ytdlp(cmd, deadline):
+    remaining = int(deadline - time.monotonic())
+    if remaining < 20:
+        raise UserError("⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.")
+    return run_cmd(cmd, remaining)
+
+
+def _output_text(proc):
+    return ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+
+
+def _height_steps():
+    steps = [h for h in (720, 480, 360) if MIN_HEIGHT <= h <= TARGET_HEIGHT]
+    return steps or [TARGET_HEIGHT]
+
+
+def _fetch(workdir, url, height, max_filesize, deadline):
+    cmd = ytdlp_base_cmd(workdir) + [
+        "-f", f"bv*[height<={height}]+ba/b[height<={height}]/b",
+        "-S", "vcodec:h264,acodec:aac",
+        "--merge-output-format", "mp4",
+        "--max-filesize", max_filesize,
+        "--", url,
+    ]
+    proc = run_ytdlp(cmd, deadline)
+    text = _output_text(proc)
+    return pick_output(workdir), text, proc.returncode
+
+
+def download_video(workdir, url, deadline):
+    """Скачивает видео в максимально хорошем качестве (до TARGET_HEIGHT).
+
+    1. Если видео помещается в лимит Telegram, возвращаем один небольшой файл.
+    2. Если нет, скачиваем то же качество целиком (до SPLIT_MAX_MB), и вызывающий код режет его на части.
+    3. Если и так слишком большое, понижаем качество, пока не влезет в SPLIT_MAX_MB.
+    """
+    steps = _height_steps()
+
+    path, text, code = _fetch(workdir, url, steps[0], FIT_MAX_FILESIZE, deadline)
+    if path:
+        return path
+    if "max-filesize" not in text:
+        log.error("yt-dlp код %s для %s: %s", code, url, text[-1500:])
+        raise UserError(explain_ytdlp_error(text))
+
+    for height in steps:
+        path, text, code = _fetch(workdir, url, height, SPLIT_MAX_FILESIZE, deadline)
+        if path:
+            return path
+        if "max-filesize" in text:
+            continue
+        log.error("yt-dlp код %s для %s: %s", code, url, text[-1500:])
+        raise UserError(explain_ytdlp_error(text))
+
+    raise UserError(
+        f"❌ Видео слишком большое: даже в {steps[-1]}p оно весит больше {SPLIT_MAX_MB} МБ. "
+        "Попробуй ролик покороче."
+    )
+
+
+def split_video(path, workdir, on_start=None):
+    """Режет видео на части без перекодирования, каждая часть не больше лимита Telegram."""
+    duration = probe_duration(path)
+    if not duration or duration <= 0:
+        raise UserError("❌ Не удалось определить длину видео.")
+
+    size = os.path.getsize(path)
+    parts_count = max(2, math.ceil(size / (MAX_UPLOAD_BYTES * 0.8)))
+    seg = duration / parts_count
+    if on_start:
+        on_start()
+
+    pattern = os.path.join(workdir, "part_%03d.mp4")
+    for _ in range(4):
+        for old in glob.glob(os.path.join(workdir, "part_*.mp4")):
+            os.remove(old)
+
+        proc = run_cmd(
+            [
+                "ffmpeg", "-y", "-i", path,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c", "copy",
+                "-f", "segment",
+                "-segment_time", f"{seg:.2f}",
+                "-reset_timestamps", "1",
+                "-segment_format_options", "movflags=+faststart",
+                pattern,
+            ],
+            SPLIT_TIMEOUT,
+        )
+        parts = sorted(glob.glob(os.path.join(workdir, "part_*.mp4")))
+        if proc.returncode != 0 or not parts:
+            log.error("ffmpeg (резка) завершился с ошибкой: %s", (proc.stderr or "")[-1500:])
+            raise UserError("❌ Не удалось разрезать видео на части.")
+        if all(os.path.getsize(p) <= MAX_UPLOAD_BYTES for p in parts):
+            os.remove(path)
+            return parts
+        seg *= 0.7  # часть получилась больше лимита: режем мельче
+
+    raise UserError("❌ Не удалось разрезать видео на части нужного размера.")
+
+
 def deliver_generic(chat_id, status, url, kind, workdir):
     if not is_public_url(url):
         raise UserError("❌ Эта ссылка недоступна для скачивания.")
 
-    cmd = ytdlp_base_cmd(workdir)
+    deadline = time.monotonic() + YTDLP_TIMEOUT
+
     if kind == "dl_audio":
-        cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "5"]
-    else:
-        cmd += [
-            "-f", "bv*+ba/b",
-            "-S", "res:720,vcodec:h264,acodec:aac",
-            "--merge-output-format", "mp4",
+        cmd = ytdlp_base_cmd(workdir) + [
+            "-x", "--audio-format", "mp3", "--audio-quality", "5",
+            "--max-filesize", "200M",
+            "--", url,
         ]
-    cmd += ["--", url]
-
-    proc = run_cmd(cmd, YTDLP_TIMEOUT)
-    if proc.returncode != 0:
-        log.error("yt-dlp код %s для %s: %s", proc.returncode, url, (proc.stderr or "")[-1500:])
-
-    if kind == "dl_audio":
+        proc = run_ytdlp(cmd, deadline)
         path = pick_output(workdir, (".mp3",))
         if not path:
-            raise UserError(explain_ytdlp_error(proc.stderr))
+            text = _output_text(proc)
+            log.error("yt-dlp код %s для %s: %s", proc.returncode, url, text[-1500:])
+            raise UserError(explain_ytdlp_error(text))
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
             raise UserError("❌ Аудио больше 50 МБ: Telegram не позволяет ботам отправлять такие файлы.")
         set_status(status, "📤 Отправляю аудио...")
         send_audio_file(chat_id, path)
         return
 
-    path = pick_output(workdir)
-    if not path:
-        raise UserError(explain_ytdlp_error(proc.stderr))
-    path = ensure_fits(path, workdir, lambda: set_status(status, "⚙️ Файл больше 50 МБ. Сжимаю видео..."))
-    set_status(status, "📤 Отправляю видео...")
-    send_video_file(chat_id, path)
+    path = download_video(workdir, url, deadline)
+
+    if os.path.getsize(path) <= MAX_UPLOAD_BYTES:
+        set_status(status, "📤 Отправляю видео...")
+        send_video_file(chat_id, path)
+        return
+
+    parts = split_video(path, workdir, lambda: set_status(status, "✂️ Файл больше 50 МБ. Режу на части..."))
+    total = len(parts)
+    for i, part in enumerate(parts, 1):
+        set_status(status, f"📤 Отправляю часть {i} из {total}...")
+        send_video_file(chat_id, part, caption=f"Часть {i}/{total}")
+        time.sleep(1)
 
 
 # --- Обработчики Telegram ---
