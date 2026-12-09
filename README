@@ -28,3 +28,5 @@ Telegram-бот: присылаешь ссылку (TikTok, YouTube, VK и др�
 pip install -r requirements.txt
 BOT_TOKEN=... python main.py
 ```
+
+GitHub write access test
