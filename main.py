@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
 import socket
@@ -77,8 +78,16 @@ COOKIE_CANDIDATES = [
     "cookies.txt",
 ]
 
-# Одновременно выполняем не больше 2 тяжёлых задач (скачивание/ffmpeg), остальные ждут в очереди
-heavy_slots = threading.BoundedSemaphore(int(os.getenv("HEAVY_SLOTS", "2")))
+# Скачивания выполняют HEAVY_SLOTS отдельных рабочих потоков, остальные ждут в очереди.
+# Приём сообщений от этого не зависит: меню и команды отвечают сразу.
+HEAVY_SLOTS = int(os.getenv("HEAVY_SLOTS", "2"))
+MAX_QUEUE = int(os.getenv("MAX_QUEUE", "15"))                  # сколько задач может ждать в очереди
+MAX_USER_JOBS = int(os.getenv("MAX_USER_JOBS", "2"))           # сколько задач одновременно у одного человека
+job_queue = queue.Queue()
+_queue_lock = threading.Lock()
+_running_jobs = 0
+_user_jobs = Counter()
+heavy_1080 = threading.BoundedSemaphore(1)                     # 1080p тяжёлый: не больше одного за раз
 
 
 class UserError(Exception):
@@ -836,13 +845,16 @@ def probe_media(url):
         return None
     os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
     workdir = tempfile.mkdtemp(dir=DOWNLOAD_ROOT)
+    if not probe_slots.acquire(timeout=20):
+        shutil.rmtree(workdir, ignore_errors=True)
+        return None   # слишком много проверок сразу: показываем обычное меню
     try:
-        with probe_slots:
-            proc = run_cmd(ytdlp_base_cmd(workdir) + ["-J", "--", url], PROBE_TIMEOUT)
+        proc = run_cmd(ytdlp_base_cmd(workdir) + ["-J", "--", url], PROBE_TIMEOUT)
         info = json.loads(proc.stdout)
     except (UserError, ValueError):
         return None
     finally:
+        probe_slots.release()
         shutil.rmtree(workdir, ignore_errors=True)
 
     formats = info.get("formats") or []
@@ -956,6 +968,11 @@ def handle_message(message):
         return
 
     sent = bot.reply_to(message, "🔎 Смотрю, какие качества доступны...")
+    threading.Thread(target=show_menu, args=(sent, url), daemon=True).start()
+
+
+def show_menu(sent, url):
+    """Проверка форматов может занять до минуты, поэтому идёт в своём потоке."""
     try:
         info = probe_media(url)
     except Exception:
@@ -981,6 +998,7 @@ def _is_download_callback(call):
 def process_download(call):
     chat_id = call.message.chat.id
     prompt_id = call.message.message_id
+    user_id = call.from_user.id
     link = get_link(chat_id, prompt_id)
 
     if not link:
@@ -1003,28 +1021,78 @@ def process_download(call):
             return
         _in_progress.add(key)
 
-    bot.answer_callback_query(call.id)
-
-    status = None
-    workdir = None
-    slot_taken = False
+    queued = False
     try:
-        stat_inc("requests", url)
-        status = bot.send_message(chat_id, "⏳ Начинаю обработку...")
+        mode = cache_mode(kind, height)
 
-        cached = cache_get(url, cache_mode(kind, height))
+        # Быстрый путь: этот файл уже отправляли, берём его из кэша без очереди
+        cached = cache_get(url, mode)
         if cached:
+            bot.answer_callback_query(call.id)
+            stat_inc("requests", url)
             if resend_cached(chat_id, cached):
                 stat_inc("cache_hits")
                 stat_inc("ok")
-                delete_status(status)
                 return
-            cache_drop(url, cache_mode(kind, height))
+            cache_drop(url, mode)
+            stat_inc("requests")  # уйдёт в обычную очередь ниже
+            answered = True
+        else:
+            answered = False
 
-        if not heavy_slots.acquire(blocking=False):
-            set_status(status, "🕒 Много запросов, ты в очереди...")
-            heavy_slots.acquire()
-        slot_taken = True
+        with _queue_lock:
+            if _user_jobs[user_id] >= MAX_USER_JOBS:
+                reason = f"У тебя уже {MAX_USER_JOBS} загрузки в работе. Дождись их завершения."
+            elif job_queue.qsize() >= MAX_QUEUE:
+                reason = "Сейчас очень много запросов. Попробуй через несколько минут."
+            else:
+                reason = None
+                _user_jobs[user_id] += 1
+                ahead = job_queue.qsize() + _running_jobs
+
+        if reason:
+            if answered:
+                bot.send_message(chat_id, reason)
+            else:
+                bot.answer_callback_query(call.id, reason, show_alert=True)
+            return
+
+        if not answered:
+            bot.answer_callback_query(call.id)
+            stat_inc("requests", url)
+        try:
+            if ahead >= HEAVY_SLOTS:
+                text = f"🕒 Ты в очереди, впереди {ahead - HEAVY_SLOTS + 1}. Начну, как только освобожусь."
+            else:
+                text = "⏳ Начинаю обработку..."
+            status = bot.send_message(chat_id, text)
+        except Exception:
+            with _queue_lock:
+                _user_jobs[user_id] -= 1
+            raise
+        job_queue.put({
+            "chat_id": chat_id, "status": status, "url": url, "kind": kind,
+            "height": height, "dim": dim, "user_id": user_id, "key": key,
+        })
+        queued = True
+    except Exception:
+        log.exception("Не удалось поставить в очередь %s", url)
+    finally:
+        if not queued:
+            with _in_progress_lock:
+                _in_progress.discard(key)
+
+
+def run_job(job):
+    chat_id, status, url = job["chat_id"], job["status"], job["url"]
+    kind, height, dim = job["kind"], job["height"], job["dim"]
+    workdir = None
+    sem_1080 = heavy_1080 if (kind == "dl_video" and height and height >= 1000) else None
+    try:
+        if sem_1080:
+            if not sem_1080.acquire(blocking=False):
+                set_status(status, "🕒 Сейчас уже скачивается другое 1080p, жду своей очереди...")
+                sem_1080.acquire()
         set_status(status, "⏳ Скачиваю...")
 
         os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
@@ -1039,23 +1107,43 @@ def process_download(call):
         delete_status(status)
     except UserError as e:
         stat_inc("errors")
-        if status:
-            set_status(status, str(e))
+        set_status(status, str(e))
         if "Не удалось" in str(e):
             notify_admin(f"⚠️ {e}\n{url}")
     except Exception:
         stat_inc("errors")
         log.exception("Ошибка при обработке %s", url)
-        if status:
-            set_status(status, "❌ Что-то пошло не так при отправке. Попробуй ещё раз позже.")
+        set_status(status, "❌ Что-то пошло не так при отправке. Попробуй ещё раз позже.")
         notify_admin(f"⚠️ Неожиданная ошибка\n{url}\n{traceback.format_exc()[-1500:]}")
     finally:
-        if slot_taken:
-            heavy_slots.release()
+        if sem_1080:
+            try:
+                sem_1080.release()
+            except ValueError:
+                pass
         if workdir:
             shutil.rmtree(workdir, ignore_errors=True)
-        with _in_progress_lock:
-            _in_progress.discard(key)
+
+
+def job_worker():
+    """Рабочий поток: берёт задачи из очереди по одной."""
+    global _running_jobs
+    while True:
+        job = job_queue.get()
+        with _queue_lock:
+            _running_jobs += 1
+        try:
+            run_job(job)
+        except Exception:
+            log.exception("Сбой рабочего потока")
+        finally:
+            with _queue_lock:
+                _running_jobs -= 1
+                _user_jobs[job["user_id"]] -= 1
+                if _user_jobs[job["user_id"]] <= 0:
+                    del _user_jobs[job["user_id"]]
+            with _in_progress_lock:
+                _in_progress.discard(job["key"])
 
 
 def ytdlp_updater():
@@ -1098,6 +1186,8 @@ if __name__ == "__main__":
     if os.getenv("YTDLP_AUTO_UPDATE", "1") == "1":
         threading.Thread(target=ytdlp_updater, daemon=True).start()
     setup_commands()
+    for _ in range(max(1, HEAVY_SLOTS)):
+        threading.Thread(target=job_worker, daemon=True).start()
 
     log.info("Бот запущен")
     bot.infinity_polling(
