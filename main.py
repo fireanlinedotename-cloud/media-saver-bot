@@ -71,6 +71,7 @@ PROBE_COOLDOWN = float(os.getenv("PROBE_COOLDOWN", "2"))               # не ч
 MAX_PENDING_PROBES = int(os.getenv("MAX_PENDING_PROBES", "10"))        # сколько проверок ссылок ждёт одновременно
 KEEPALIVE_URL = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")  # адрес для самопинга (Render задаёт сам)
 KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL", "600"))       # раз в 10 минут, Render усыпляет через 15
+MAX_LINKS = int(os.getenv("MAX_LINKS", "3"))                           # сколько ссылок берём из одного сообщения
 HTTP_TIMEOUT = (5, 30)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -104,7 +105,212 @@ _shutdown_done = threading.Event()
 
 
 class UserError(Exception):
-    """Ошибка, текст которой безопасно показать пользователю."""
+    """Ошибка, текст которой безопасно показать пользователю. Хранит ключ сообщения и параметры:
+    текст подбирается под язык человека в момент показа. Ключи на fail_ означают «стоит сообщить владельцу»."""
+
+    def __init__(self, key, **params):
+        super().__init__(key)
+        self.key = key
+        self.params = params
+
+    def text(self, lang=None):
+        return t(self.key, lang, **self.params)
+
+    @property
+    def notify(self):
+        return self.key.startswith("fail_")
+
+
+# --- Языки: русский (по умолчанию) и английский ---
+RU_LANGS = ("ru", "uk", "be", "kk")
+_ctx = threading.local()   # язык текущего потока (обработчик или задача); у каждого человека свой
+
+MESSAGES = {
+    "ru": {
+        "err_timeout": "⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.",
+        "err_no_program": "❌ На сервере не хватает нужной программы. Напиши автору бота.",
+        "err_cant_compress": "❌ Файл больше 50 МБ, и сжать его не получилось.",
+        "err_compress_long": "❌ Видео длинное и не помещается в 50 МБ (лимит Telegram для ботов). "
+                             "Сжимать его на этом сервере слишком долго. Попробуй ролик покороче.",
+        "err_too_long_50": "❌ Видео слишком длинное: в 50 МБ (лимит Telegram для ботов) оно не помещается в нормальном качестве.",
+        "fail_compress": "❌ Не удалось сжать видео.",
+        "err_still_big": "❌ Даже после сжатия видео больше 50 МБ.",
+        "err_file_big": "❌ Файл слишком большой.",
+        "fail_file": "❌ Не удалось скачать файл.",
+        "fail_audio_extract": "❌ Не удалось извлечь аудио.",
+        "fail_photos": "❌ Не удалось загрузить фото.",
+        "fail_video_get": "❌ Не удалось получить видео.",
+        "err_video_huge": "❌ Видео слишком большое: даже в {h}p оно весит больше {mb} МБ. Попробуй ролик покороче.",
+        "fail_duration": "❌ Не удалось определить длину видео.",
+        "fail_split": "❌ Не удалось разрезать видео на части.",
+        "fail_split_size": "❌ Не удалось разрезать видео на части нужного размера.",
+        "err_link_unavailable": "❌ Эта ссылка недоступна для скачивания.",
+        "err_audio_big": "❌ Аудио больше 50 МБ: Telegram не позволяет ботам отправлять такие файлы.",
+        "err_too_long_video": "❌ Видео длиннее {minutes} минут, такое бот не скачивает.",
+        "err_youtube": "❌ YouTube не отдаёт видео серверу бота. Попробуй другую ссылку или позже.",
+        "err_unsupported": "❌ Эта ссылка не поддерживается.",
+        "err_private": "❌ Видео закрытое или требует входа в аккаунт.",
+        "err_unavailable": "❌ Видео недоступно.",
+        "err_dl_big": "❌ Файл слишком большой для скачивания.",
+        "fail_dl": "❌ Не удалось скачать. Проверь ссылку и попробуй ещё раз.",
+        "st_loading": "📥 Загружаю...",
+        "st_sending_audio": "📤 Отправляю аудио...",
+        "st_sending_photo": "📤 Отправляю фото...",
+        "st_compressing": "⚙️ Файл больше 50 МБ. Сжимаю видео...",
+        "st_sending_video": "📤 Отправляю видео...",
+        "st_splitting": "✂️ Файл больше 50 МБ. Режу на части...",
+        "st_sending_part": "📤 Отправляю часть {i} из {total}...",
+        "st_downloading": "⏳ Скачиваю...",
+        "st_progress": "⏳ Скачиваю… {pct}%",
+        "st_starting": "⏳ Начинаю обработку...",
+        "st_queued": "🕒 Ты в очереди, впереди {n}. Начну, как только освобожусь.",
+        "st_wait_1080": "🕒 Сейчас уже скачивается другое 1080p, жду своей очереди...",
+        "st_failed": "❌ Что-то пошло не так при отправке. Попробуй ещё раз позже.",
+        "st_shutdown_job": "♻️ Бот обновляется, загрузка не успела закончиться. Отправь ссылку ещё раз через минуту.",
+        "welcome": (
+            "👋 <b>Привет! Я твой универсальный загрузчик.</b>\n\n"
+            "Отправь мне ссылку на видео (TikTok, VK, YouTube и другие сайты), "
+            "и я скачаю его, сконвертирую в MP3 или соберу карусель фото!\n\n"
+            "🎬 Для большинства сайтов я покажу, какие качества есть у ролика, и ты выберешь нужное "
+            "(есть и 1080p, но он тяжёлый).\n"
+            "✂️ Если файл больше 50 МБ (лимит Telegram), пришлю его несколькими частями в том же качестве.\n"
+            "⚡ Если ты уже качал эту ссылку, повторно пришлю мгновенно.\n"
+            "📎 Можно прислать сразу несколько ссылок в одном сообщении (до {max_links}).\n\n"
+            "💡 <i>Совет:</i> меня можно вызывать прямо в любом чате: <code>@имя_бота ссылка</code>"
+        ),
+        "need_link": "Пожалуйста, отправь корректную ссылку на видео.",
+        "restarting": "♻️ Бот перезапускается. Отправь ссылку ещё раз через минуту.",
+        "too_fast": "⏳ Не так быстро, подожди пару секунд и отправь ссылку ещё раз.",
+        "looking": "🔎 Смотрю, какие качества доступны...",
+        "too_many_links": "ℹ️ Беру первые {n} ссылки из сообщения, остальные отправь отдельно.",
+        "al_restarting": "Бот перезапускается. Попробуй ещё раз через минуту.",
+        "al_expired": "Ссылка устарела. Отправь её ещё раз.",
+        "al_busy": "Уже обрабатываю, подожди немного.",
+        "al_user_limit": "У тебя уже {n} загрузки в работе. Дождись их завершения.",
+        "al_queue_full": "Сейчас очень много запросов. Попробуй через несколько минут.",
+        "id_text": "Твой Telegram ID: <code>{id}</code>",
+        "donate_button": "🎁 Поддержать автора",
+        "donate_text": "🤝 <b>Поддержка проекта</b>\n\n"
+                       "Если тебе нравится сервис, ты можешь поддержать разработчика по кнопке ниже!",
+        "inline_title": "🎬 Скачать Видео / Медиа",
+        "inline_desc": "Отправить ссылку на обработку: {url}",
+        "menu_pick_quality": "🎯 <b>Выбери качество:</b>",
+        "menu_split_note": "✂️ Файл больше 50 МБ пришлю несколькими частями.",
+        "menu_warn_1080": "⚠️ <b>1080p</b> очень тяжёлый: бот работает на слабом сервере, "
+                          "поэтому такое видео может скачиваться долго, а иногда не получится. "
+                          "Надёжнее 720p.",
+        "menu_pick_format": "🎯 <b>Выбери формат для скачивания:</b>",
+        "btn_video": "🎬 Видео / Фото",
+        "btn_mp3": "🎵 MP3 (Аудио)",
+        "size_mb": "~{n} МБ",
+        "size_gb": "~{n:.1f} ГБ",
+        "cmd_start": "🚀 Перезапустить бота",
+        "cmd_help": "❓ Как пользоваться",
+        "cmd_donate": "☕ Поддержать проект",
+    },
+    "en": {
+        "err_timeout": "⏱ Processing took too long. Try another link.",
+        "err_no_program": "❌ The server is missing a required program. Please contact the bot's author.",
+        "err_cant_compress": "❌ The file is over 50 MB and could not be compressed.",
+        "err_compress_long": "❌ The video is long and doesn't fit into 50 MB (Telegram's limit for bots). "
+                             "Compressing it on this server would take too long. Try a shorter video.",
+        "err_too_long_50": "❌ The video is too long: it can't fit into 50 MB (Telegram's limit for bots) in decent quality.",
+        "fail_compress": "❌ Couldn't compress the video.",
+        "err_still_big": "❌ The video is still over 50 MB even after compression.",
+        "err_file_big": "❌ The file is too large.",
+        "fail_file": "❌ Couldn't download the file.",
+        "fail_audio_extract": "❌ Couldn't extract the audio.",
+        "fail_photos": "❌ Couldn't load the photos.",
+        "fail_video_get": "❌ Couldn't get the video.",
+        "err_video_huge": "❌ The video is too large: even at {h}p it weighs more than {mb} MB. Try a shorter video.",
+        "fail_duration": "❌ Couldn't determine the video length.",
+        "fail_split": "❌ Couldn't split the video into parts.",
+        "fail_split_size": "❌ Couldn't split the video into parts of the right size.",
+        "err_link_unavailable": "❌ This link can't be downloaded.",
+        "err_audio_big": "❌ The audio is over 50 MB: Telegram doesn't let bots send files that large.",
+        "err_too_long_video": "❌ The video is longer than {minutes} minutes, the bot doesn't download those.",
+        "err_youtube": "❌ YouTube isn't serving this video to the bot's server. Try another link or try later.",
+        "err_unsupported": "❌ This link isn't supported.",
+        "err_private": "❌ The video is private or requires signing in.",
+        "err_unavailable": "❌ The video is unavailable.",
+        "err_dl_big": "❌ The file is too large to download.",
+        "fail_dl": "❌ Couldn't download. Check the link and try again.",
+        "st_loading": "📥 Loading...",
+        "st_sending_audio": "📤 Sending audio...",
+        "st_sending_photo": "📤 Sending photos...",
+        "st_compressing": "⚙️ The file is over 50 MB. Compressing the video...",
+        "st_sending_video": "📤 Sending video...",
+        "st_splitting": "✂️ The file is over 50 MB. Splitting into parts...",
+        "st_sending_part": "📤 Sending part {i} of {total}...",
+        "st_downloading": "⏳ Downloading...",
+        "st_progress": "⏳ Downloading… {pct}%",
+        "st_starting": "⏳ Starting...",
+        "st_queued": "🕒 You're in the queue, {n} ahead of you. I'll start as soon as I'm free.",
+        "st_wait_1080": "🕒 Another 1080p video is downloading right now, waiting for my turn...",
+        "st_failed": "❌ Something went wrong while sending. Please try again later.",
+        "st_shutdown_job": "♻️ The bot is updating and your download didn't finish. Send the link again in a minute.",
+        "welcome": (
+            "👋 <b>Hi! I'm your all-in-one downloader.</b>\n\n"
+            "Send me a link to a video (TikTok, VK, YouTube and other sites) "
+            "and I'll download it, convert it to MP3 or collect a photo carousel!\n\n"
+            "🎬 For most sites I'll show which qualities the video really has, and you pick one "
+            "(1080p is available too, but it's heavy).\n"
+            "✂️ If a file is over 50 MB (Telegram's limit), I'll send it in several parts in the same quality.\n"
+            "⚡ If you've already downloaded a link, I'll resend it instantly.\n"
+            "📎 You can send several links in one message (up to {max_links}).\n\n"
+            "💡 <i>Tip:</i> you can call me in any chat: <code>@bot_name link</code>"
+        ),
+        "need_link": "Please send a valid link to a video.",
+        "restarting": "♻️ The bot is restarting. Send the link again in a minute.",
+        "too_fast": "⏳ Not so fast, wait a couple of seconds and send the link again.",
+        "looking": "🔎 Checking which qualities are available...",
+        "too_many_links": "ℹ️ I'm taking the first {n} links from the message, send the rest separately.",
+        "al_restarting": "The bot is restarting. Try again in a minute.",
+        "al_expired": "This link has expired. Send it again.",
+        "al_busy": "Already working on it, please wait.",
+        "al_user_limit": "You already have {n} downloads in progress. Wait for them to finish.",
+        "al_queue_full": "There are a lot of requests right now. Try again in a few minutes.",
+        "id_text": "Your Telegram ID: <code>{id}</code>",
+        "donate_button": "🎁 Support the author",
+        "donate_text": "🤝 <b>Support the project</b>\n\n"
+                       "If you like the service, you can support the developer with the button below!",
+        "inline_title": "🎬 Download Video / Media",
+        "inline_desc": "Send the link for processing: {url}",
+        "menu_pick_quality": "🎯 <b>Choose quality:</b>",
+        "menu_split_note": "✂️ Files over 50 MB will be sent in several parts.",
+        "menu_warn_1080": "⚠️ <b>1080p</b> is very heavy: the bot runs on a weak server, "
+                          "so such a video can take long to download and sometimes fails. "
+                          "720p is more reliable.",
+        "menu_pick_format": "🎯 <b>Choose a download format:</b>",
+        "btn_video": "🎬 Video / Photos",
+        "btn_mp3": "🎵 MP3 (Audio)",
+        "size_mb": "~{n} MB",
+        "size_gb": "~{n:.1f} GB",
+        "cmd_start": "🚀 Restart the bot",
+        "cmd_help": "❓ How to use",
+        "cmd_donate": "☕ Support the project",
+    },
+}
+
+
+def lang_of(user):
+    """Язык интерфейса по настройкам Telegram у человека: русский для ru/uk/be/kk и если неизвестно, иначе английский."""
+    code = (getattr(user, "language_code", None) or "ru").lower()
+    return "ru" if code.split("-")[0] in RU_LANGS else "en"
+
+
+def set_lang(user):
+    _ctx.lang = lang_of(user)
+    return _ctx.lang
+
+
+def cur_lang():
+    return getattr(_ctx, "lang", "ru")
+
+
+def t(key, lang=None, **kw):
+    text = MESSAGES.get(lang or cur_lang(), MESSAGES["ru"]).get(key) or MESSAGES["ru"][key]
+    return text.format(**kw) if kw else text
 
 
 # --- Хранилище ссылок: ключ = (chat_id, id сообщения с кнопками) ---
@@ -231,6 +437,16 @@ def extract_url(text):
     return match.group(0).rstrip(".,;:!?)»\"'")
 
 
+def extract_urls(text, limit=None):
+    """Все ссылки из сообщения по порядку, без повторов."""
+    found = []
+    for raw in re.findall(r"https?://[^\s]+", text or ""):
+        url = raw.rstrip(".,;:!?)»\"'")
+        if url and url not in found:
+            found.append(url)
+    return found[:limit] if limit else found
+
+
 def is_tiktok(url):
     host = (urlparse(url).hostname or "").lower()
     return host == "tiktok.com" or host.endswith(".tiktok.com")
@@ -264,10 +480,10 @@ def run_cmd(cmd, timeout):
         )
     except subprocess.TimeoutExpired:
         log.error("Таймаут команды: %s", cmd[0])
-        raise UserError("⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.")
+        raise UserError("err_timeout")
     except FileNotFoundError:
         log.error("Не найдена программа: %s", cmd[0])
-        raise UserError("❌ На сервере не хватает нужной программы. Напиши автору бота.")
+        raise UserError("err_no_program")
 
 
 def run_cmd_stream(cmd, timeout, on_line):
@@ -279,7 +495,7 @@ def run_cmd_stream(cmd, timeout, on_line):
         )
     except FileNotFoundError:
         log.error("Не найдена программа: %s", cmd[0])
-        raise UserError("❌ На сервере не хватает нужной программы. Напиши автору бота.")
+        raise UserError("err_no_program")
 
     timed_out = threading.Event()
 
@@ -304,7 +520,7 @@ def run_cmd_stream(cmd, timeout, on_line):
             proc.kill()
     if timed_out.is_set():
         log.error("Таймаут команды: %s", cmd[0])
-        raise UserError("⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.")
+        raise UserError("err_timeout")
     return subprocess.CompletedProcess(cmd, proc.returncode, "".join(lines), "")
 
 
@@ -320,7 +536,7 @@ def make_progress(status):
         if pct == state["p"] or now - state["t"] < PROGRESS_MIN_INTERVAL:
             return
         state["t"], state["p"] = now, pct
-        set_status(status, f"⏳ Скачиваю… {pct}%")
+        set_status(status, t("st_progress", pct=pct))
 
     return on_line
 
@@ -329,20 +545,21 @@ PROGRESS_FLAGS = ["--progress", "--newline", "--progress-template", "download:[[
 
 
 def explain_ytdlp_error(stderr):
+    """Возвращает UserError (его нужно raise) с понятной причиной."""
     text = (stderr or "").lower()
     if "does not pass filter" in text:
-        return f"❌ Видео длиннее {MAX_DURATION // 60} минут, такое бот не скачивает."
+        return UserError("err_too_long_video", minutes=MAX_DURATION // 60)
     if "sign in to confirm" in text or "not a bot" in text:
-        return "❌ YouTube не отдаёт видео серверу бота. Попробуй другую ссылку или позже."
+        return UserError("err_youtube")
     if "unsupported url" in text:
-        return "❌ Эта ссылка не поддерживается."
+        return UserError("err_unsupported")
     if "private" in text or "login required" in text or "members-only" in text:
-        return "❌ Видео закрытое или требует входа в аккаунт."
+        return UserError("err_private")
     if "unavailable" in text or "not available" in text or "removed" in text:
-        return "❌ Видео недоступно."
+        return UserError("err_unavailable")
     if "larger than max-filesize" in text:
-        return "❌ Файл слишком большой для скачивания."
-    return "❌ Не удалось скачать. Проверь ссылку и попробуй ещё раз."
+        return UserError("err_dl_big")
+    return UserError("fail_dl")
 
 
 def prepare_cookies(workdir):
@@ -406,17 +623,14 @@ def ensure_fits(path, workdir, on_compress=None):
 
     duration = probe_duration(path)
     if not duration or duration <= 0:
-        raise UserError("❌ Файл больше 50 МБ, и сжать его не получилось.")
+        raise UserError("err_cant_compress")
     if duration > COMPRESS_MAX_SECONDS:
-        raise UserError(
-            "❌ Видео длинное и не помещается в 50 МБ (лимит Telegram для ботов). "
-            "Сжимать его на этом сервере слишком долго. Попробуй ролик покороче."
-        )
+        raise UserError("err_compress_long")
 
     audio_bps = 96_000
     video_bps = int(TARGET_BYTES * 8 / duration) - audio_bps
     if video_bps < 350_000:
-        raise UserError("❌ Видео слишком длинное: в 50 МБ (лимит Telegram для ботов) оно не помещается в нормальном качестве.")
+        raise UserError("err_too_long_50")
 
     height = 720 if video_bps >= 1_200_000 else 480 if video_bps >= 700_000 else 360
     if on_compress:
@@ -439,9 +653,9 @@ def ensure_fits(path, workdir, on_compress=None):
     )
     if proc.returncode != 0 or not os.path.exists(out):
         log.error("ffmpeg завершился с ошибкой: %s", (proc.stderr or "")[-1500:])
-        raise UserError("❌ Не удалось сжать видео.")
+        raise UserError("fail_compress")
     if os.path.getsize(out) > MAX_UPLOAD_BYTES:
-        raise UserError("❌ Даже после сжатия видео больше 50 МБ.")
+        raise UserError("err_still_big")
 
     os.remove(path)
     return out
@@ -458,12 +672,12 @@ def download_file(url, dest, limit):
                 for chunk in resp.iter_content(chunk_size=256 * 1024):
                     total += len(chunk)
                     if total > limit:
-                        raise UserError("❌ Файл слишком большой.")
+                        raise UserError("err_file_big")
                     f.write(chunk)
         return dest
     except requests.RequestException as e:
         log.warning("Не удалось скачать %s: %s", url, e)
-        raise UserError("❌ Не удалось скачать файл.")
+        raise UserError("fail_file")
 
 
 def fetch_bytes(url, limit):
@@ -607,13 +821,13 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
         deliver_generic(chat_id, status, url, kind, workdir, height)
         return
 
-    set_status(status, "📥 Загружаю...")
+    set_status(status, t("st_loading"))
 
     if kind == "dl_audio":
         if not data["audio"]:
-            raise UserError("❌ Не удалось извлечь аудио.")
+            raise UserError("fail_audio_extract")
         path = download_file(data["audio"], os.path.join(workdir, "audio.mp3"), MAX_UPLOAD_BYTES)
-        set_status(status, "📤 Отправляю аудио...")
+        set_status(status, t("st_sending_audio"))
         send_audio_file(chat_id, path)
         return
 
@@ -624,8 +838,8 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
             if blob:
                 blobs.append(blob)
         if not blobs:
-            raise UserError("❌ Не удалось загрузить фото.")
-        set_status(status, "📤 Отправляю фото...")
+            raise UserError("fail_photos")
+        set_status(status, t("st_sending_photo"))
         if len(blobs) == 1:
             bot.send_photo(chat_id, blobs[0])
         else:
@@ -638,17 +852,17 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
         return
 
     if not data["video"]:
-        raise UserError("❌ Не удалось получить видео.")
+        raise UserError("fail_video_get")
     path = download_file(data["video"], os.path.join(workdir, "video.mp4"), MAX_SOURCE_BYTES)
-    path = ensure_fits(path, workdir, lambda: set_status(status, "⚙️ Файл больше 50 МБ. Сжимаю видео..."))
-    set_status(status, "📤 Отправляю видео...")
+    path = ensure_fits(path, workdir, lambda: set_status(status, t("st_compressing")))
+    set_status(status, t("st_sending_video"))
     send_video_file(chat_id, path)
 
 
 def run_ytdlp(cmd, deadline, on_progress=None):
     remaining = int(deadline - time.monotonic())
     if remaining < 20:
-        raise UserError("⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.")
+        raise UserError("err_timeout")
     if on_progress:
         return run_cmd_stream(cmd, remaining, on_progress)
     return run_cmd(cmd, remaining)
@@ -693,7 +907,7 @@ def download_video(workdir, url, deadline, height=None, dim="height", on_progres
         return path
     if "max-filesize" not in text:
         log.error("yt-dlp код %s для %s: %s", code, url, text[-1500:])
-        raise UserError(explain_ytdlp_error(text))
+        raise explain_ytdlp_error(text)
 
     for height in steps:
         path, text, code = _fetch(workdir, url, height, SPLIT_MAX_FILESIZE, deadline, dim, on_progress)
@@ -702,19 +916,16 @@ def download_video(workdir, url, deadline, height=None, dim="height", on_progres
         if "max-filesize" in text:
             continue
         log.error("yt-dlp код %s для %s: %s", code, url, text[-1500:])
-        raise UserError(explain_ytdlp_error(text))
+        raise explain_ytdlp_error(text)
 
-    raise UserError(
-        f"❌ Видео слишком большое: даже в {steps[-1]}p оно весит больше {SPLIT_MAX_MB} МБ. "
-        "Попробуй ролик покороче."
-    )
+    raise UserError("err_video_huge", h=steps[-1], mb=SPLIT_MAX_MB)
 
 
 def split_video(path, workdir, on_start=None):
     """Режет видео на части без перекодирования, каждая часть не больше лимита Telegram."""
     duration = probe_duration(path)
     if not duration or duration <= 0:
-        raise UserError("❌ Не удалось определить длину видео.")
+        raise UserError("fail_duration")
 
     size = os.path.getsize(path)
     parts_count = max(2, math.ceil(size / (MAX_UPLOAD_BYTES * 0.8)))
@@ -743,18 +954,18 @@ def split_video(path, workdir, on_start=None):
         parts = sorted(glob.glob(os.path.join(workdir, "part_*.mp4")))
         if proc.returncode != 0 or not parts:
             log.error("ffmpeg (резка) завершился с ошибкой: %s", (proc.stderr or "")[-1500:])
-            raise UserError("❌ Не удалось разрезать видео на части.")
+            raise UserError("fail_split")
         if all(os.path.getsize(p) <= MAX_UPLOAD_BYTES for p in parts):
             os.remove(path)
             return parts
         seg *= 0.7  # часть получилась больше лимита: режем мельче
 
-    raise UserError("❌ Не удалось разрезать видео на части нужного размера.")
+    raise UserError("fail_split_size")
 
 
 def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="height"):
     if not is_public_url(url):
-        raise UserError("❌ Эта ссылка недоступна для скачивания.")
+        raise UserError("err_link_unavailable")
 
     deadline = time.monotonic() + YTDLP_TIMEOUT
     on_progress = make_progress(status)
@@ -771,10 +982,10 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
         if not path:
             text = _output_text(proc)
             log.error("yt-dlp код %s для %s: %s", proc.returncode, url, text[-1500:])
-            raise UserError(explain_ytdlp_error(text))
+            raise explain_ytdlp_error(text)
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-            raise UserError("❌ Аудио больше 50 МБ: Telegram не позволяет ботам отправлять такие файлы.")
-        set_status(status, "📤 Отправляю аудио...")
+            raise UserError("err_audio_big")
+        set_status(status, t("st_sending_audio"))
         file_id = send_audio_file(chat_id, path)
         if file_id:
             cache_put(url, mode, [("audio", file_id, None)])
@@ -783,18 +994,18 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
     path = download_video(workdir, url, deadline, height, dim, on_progress)
 
     if os.path.getsize(path) <= MAX_UPLOAD_BYTES:
-        set_status(status, "📤 Отправляю видео...")
+        set_status(status, t("st_sending_video"))
         file_id = send_video_file(chat_id, path)
         if file_id:
             cache_put(url, mode, [("video", file_id, None)])
         return
 
-    parts = split_video(path, workdir, lambda: set_status(status, "✂️ Файл больше 50 МБ. Режу на части..."))
+    parts = split_video(path, workdir, lambda: set_status(status, t("st_splitting")))
     total = len(parts)
     cached = []
     for i, part in enumerate(parts, 1):
-        set_status(status, f"📤 Отправляю часть {i} из {total}...")
-        caption = f"Часть {i}/{total}"
+        set_status(status, t("st_sending_part", i=i, total=total))
+        caption = f"📦 {i}/{total}"   # без языка: подпись попадает в общий кэш
         file_id = send_video_file(chat_id, part, caption=caption)
         cached.append(("video", file_id, caption))
         time.sleep(1)
@@ -805,23 +1016,14 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
 # --- Обработчики Telegram ---
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    bot.reply_to(
-        message,
-        "👋 <b>Привет! Я твой универсальный загрузчик.</b>\n\n"
-        "Отправь мне ссылку на видео (TikTok, VK, YouTube и другие сайты), "
-        "и я скачаю его, сконвертирую в MP3 или соберу карусель фото!\n\n"
-        "🎬 Для большинства сайтов я покажу, какие качества есть у ролика, и ты выберешь нужное "
-        "(есть и 1080p, но он тяжёлый).\n"
-        "✂️ Если файл больше 50 МБ (лимит Telegram), пришлю его несколькими частями в том же качестве.\n"
-        "⚡ Если ты уже качал эту ссылку, повторно пришлю мгновенно.\n\n"
-        "💡 <i>Совет:</i> меня можно вызывать прямо в любом чате: <code>@имя_бота ссылка</code>",
-        parse_mode="HTML",
-    )
+    set_lang(message.from_user)
+    bot.reply_to(message, t("welcome", max_links=MAX_LINKS), parse_mode="HTML")
 
 
 @bot.message_handler(commands=["id"])
 def send_id(message):
-    bot.reply_to(message, f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
+    set_lang(message.from_user)
+    bot.reply_to(message, t("id_text", id=message.from_user.id), parse_mode="HTML")
 
 
 @bot.message_handler(commands=["stats"])
@@ -849,21 +1051,17 @@ def send_stats(message):
 
 @bot.message_handler(commands=["donate"])
 def send_donate(message):
+    set_lang(message.from_user)
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("🎁 Поддержать автора", url=LINKNI_URL))
-    bot.reply_to(
-        message,
-        "🤝 <b>Поддержка проекта</b>\n\n"
-        "Если тебе нравится сервис, ты можешь поддержать разработчика по кнопке ниже!",
-        reply_markup=markup,
-        parse_mode="HTML",
-    )
+    markup.add(InlineKeyboardButton(t("donate_button"), url=LINKNI_URL))
+    bot.reply_to(message, t("donate_text"), reply_markup=markup, parse_mode="HTML")
 
 
 # --- Инлайн-режим (@bot <ссылка>) ---
 @bot.inline_handler(func=lambda query: len(query.query) > 0)
 def query_text(inline_query):
     try:
+        set_lang(inline_query.from_user)
         url = extract_url(inline_query.query)
         if not url:
             bot.answer_inline_query(inline_query.id, [])
@@ -871,8 +1069,8 @@ def query_text(inline_query):
         results = [
             InlineQueryResultArticle(
                 id="1",
-                title="🎬 Скачать Видео / Медиа",
-                description=f"Отправить ссылку на обработку: {url}",
+                title=t("inline_title"),
+                description=t("inline_desc", url=url),
                 input_message_content=InputTextMessageContent(url),
             )
         ]
@@ -954,7 +1152,7 @@ def format_duration(seconds):
 
 def format_size(num_bytes):
     mb = num_bytes / (1024 * 1024)
-    return f"~{mb / 1024:.1f} ГБ" if mb >= 1024 else f"~{max(1, round(mb))} МБ"
+    return t("size_gb", n=mb / 1024) if mb >= 1024 else t("size_mb", n=max(1, round(mb)))
 
 
 def build_menu(info):
@@ -969,7 +1167,7 @@ def build_menu(info):
         lines.append("")
 
     if info and info.get("qualities"):
-        lines.append("🎯 <b>Выбери качество:</b>")
+        lines.append(t("menu_pick_quality"))
         buttons = []
         for height, size in info["qualities"]:
             label = f"🎬 {height}p"
@@ -979,41 +1177,47 @@ def build_menu(info):
                 label += " ⚠️"
             buttons.append(InlineKeyboardButton(label, callback_data=f"dl_q{height}"))
         markup.add(*buttons)
-        markup.add(InlineKeyboardButton("🎵 MP3 (Аудио)", callback_data="dl_audio"))
+        markup.add(InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"))
         lines.append("")
-        lines.append("✂️ Файл больше 50 МБ пришлю несколькими частями.")
+        lines.append(t("menu_split_note"))
         if any(h >= 1000 for h, _ in info["qualities"]):
-            lines.append(
-                "⚠️ <b>1080p</b> очень тяжёлый: бот работает на слабом сервере, "
-                "поэтому такое видео может скачиваться долго, а иногда не получится. "
-                "Надёжнее 720p."
-            )
+            lines.append(t("menu_warn_1080"))
     else:
-        lines.append("🎯 <b>Выбери формат для скачивания:</b>")
+        lines.append(t("menu_pick_format"))
         markup.add(
-            InlineKeyboardButton("🎬 Видео / Фото", callback_data="dl_video"),
-            InlineKeyboardButton("🎵 MP3 (Аудио)", callback_data="dl_audio"),
+            InlineKeyboardButton(t("btn_video"), callback_data="dl_video"),
+            InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"),
         )
     return "\n".join(lines), markup
 
 
 @bot.message_handler(content_types=["text"])
 def handle_message(message):
-    url = extract_url(message.text)
-    if not url:
+    lang = set_lang(message.from_user)
+    all_urls = extract_urls(message.text)
+    if not all_urls:
         if message.chat.type == "private":
-            bot.reply_to(message, "Пожалуйста, отправь корректную ссылку на видео.")
+            bot.reply_to(message, t("need_link"))
         return
+    urls = all_urls[:MAX_LINKS]
 
-    if is_tiktok(url):
-        # для TikTok качество не выбирается (tikwm отдаёт одно), поэтому обычное меню
-        text, markup = build_menu(None)
-        sent = bot.reply_to(message, text, reply_markup=markup, parse_mode="HTML")
-        remember_url(sent.chat.id, sent.message_id, url)
+    others = []
+    for url in urls:
+        if is_tiktok(url):
+            # для TikTok качество не выбирается (tikwm отдаёт одно), поэтому обычное меню
+            text, markup = build_menu(None)
+            sent = bot.reply_to(message, text, reply_markup=markup, parse_mode="HTML")
+            remember_url(sent.chat.id, sent.message_id, url)
+        else:
+            others.append(url)
+
+    if len(all_urls) > MAX_LINKS:
+        bot.reply_to(message, t("too_many_links", n=MAX_LINKS))
+    if not others:
         return
 
     if _shutdown.is_set():
-        bot.reply_to(message, "♻️ Бот перезапускается. Отправь ссылку ещё раз через минуту.")
+        bot.reply_to(message, t("restarting"))
         return
 
     user_id = message.from_user.id if message.from_user else 0
@@ -1025,19 +1229,21 @@ def handle_message(message):
             too_fast = False
             _last_probe[user_id] = now
             if len(_last_probe) > 5000:   # чистим старые записи, чтобы словарь не рос бесконечно
-                for uid in [u for u, t in _last_probe.items() if now - t > 3600]:
+                for uid in [u for u, ts in _last_probe.items() if now - ts > 3600]:
                     del _last_probe[uid]
     if too_fast:
-        bot.reply_to(message, "⏳ Не так быстро, подожди пару секунд и отправь ссылку ещё раз.")
+        bot.reply_to(message, t("too_fast"))
         return
 
-    sent = bot.reply_to(message, "🔎 Смотрю, какие качества доступны...")
-    threading.Thread(target=show_menu, args=(sent, url), daemon=True).start()
+    for url in others:
+        sent = bot.reply_to(message, t("looking"))
+        threading.Thread(target=show_menu, args=(sent, url, lang), daemon=True).start()
 
 
-def show_menu(sent, url):
+def show_menu(sent, url, lang=None):
     """Проверка форматов может занять до минуты, поэтому идёт в своём потоке."""
     global _pending_probes
+    _ctx.lang = lang or "ru"
     with _probe_lock:
         overloaded = _pending_probes >= MAX_PENDING_PROBES
         if not overloaded:
@@ -1069,16 +1275,17 @@ def _is_download_callback(call):
 
 @bot.callback_query_handler(func=_is_download_callback)
 def process_download(call):
+    lang = set_lang(call.from_user)
     chat_id = call.message.chat.id
     prompt_id = call.message.message_id
     user_id = call.from_user.id
     link = get_link(chat_id, prompt_id)
 
     if _shutdown.is_set():
-        bot.answer_callback_query(call.id, "Бот перезапускается. Попробуй ещё раз через минуту.", show_alert=True)
+        bot.answer_callback_query(call.id, t("al_restarting"), show_alert=True)
         return
     if not link:
-        bot.answer_callback_query(call.id, "Ссылка устарела. Отправь её ещё раз.")
+        bot.answer_callback_query(call.id, t("al_expired"))
         return
     url = link["url"]
     dim = "width" if link.get("portrait") else "height"
@@ -1093,7 +1300,7 @@ def process_download(call):
     key = (chat_id, prompt_id, call.data)
     with _in_progress_lock:
         if key in _in_progress:
-            bot.answer_callback_query(call.id, "Уже обрабатываю, подожди немного.")
+            bot.answer_callback_query(call.id, t("al_busy"))
             return
         _in_progress.add(key)
 
@@ -1118,9 +1325,9 @@ def process_download(call):
 
         with _queue_lock:
             if _user_jobs[user_id] >= MAX_USER_JOBS:
-                reason = f"У тебя уже {MAX_USER_JOBS} загрузки в работе. Дождись их завершения."
+                reason = t("al_user_limit", n=MAX_USER_JOBS)
             elif job_queue.qsize() >= MAX_QUEUE:
-                reason = "Сейчас очень много запросов. Попробуй через несколько минут."
+                reason = t("al_queue_full")
             else:
                 reason = None
                 _user_jobs[user_id] += 1
@@ -1138,9 +1345,9 @@ def process_download(call):
             stat_inc("requests", url)
         try:
             if ahead >= HEAVY_SLOTS:
-                text = f"🕒 Ты в очереди, впереди {ahead - HEAVY_SLOTS + 1}. Начну, как только освобожусь."
+                text = t("st_queued", n=ahead - HEAVY_SLOTS + 1)
             else:
-                text = "⏳ Начинаю обработку..."
+                text = t("st_starting")
             status = bot.send_message(chat_id, text)
         except Exception:
             with _queue_lock:
@@ -1149,7 +1356,7 @@ def process_download(call):
         global _job_counter
         job = {
             "chat_id": chat_id, "status": status, "url": url, "kind": kind,
-            "height": height, "dim": dim, "user_id": user_id, "key": key,
+            "height": height, "dim": dim, "user_id": user_id, "key": key, "lang": lang,
         }
         with _queue_lock:
             _job_counter += 1
@@ -1169,13 +1376,14 @@ def run_job(job):
     chat_id, status, url = job["chat_id"], job["status"], job["url"]
     kind, height, dim = job["kind"], job["height"], job["dim"]
     workdir = None
+    _ctx.lang = job.get("lang", "ru")
     sem_1080 = heavy_1080 if (kind == "dl_video" and height and height >= 1000) else None
     try:
         if sem_1080:
             if not sem_1080.acquire(blocking=False):
-                set_status(status, "🕒 Сейчас уже скачивается другое 1080p, жду своей очереди...")
+                set_status(status, t("st_wait_1080"))
                 sem_1080.acquire()
-        set_status(status, "⏳ Скачиваю...")
+        set_status(status, t("st_downloading"))
 
         os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
         workdir = tempfile.mkdtemp(dir=DOWNLOAD_ROOT)
@@ -1189,13 +1397,13 @@ def run_job(job):
         delete_status(status)
     except UserError as e:
         stat_inc("errors")
-        set_status(status, str(e))
-        if "Не удалось" in str(e):
-            notify_admin(f"⚠️ {e}\n{url}")
+        set_status(status, e.text())
+        if e.notify:
+            notify_admin(f"⚠️ {MESSAGES['ru'][e.key].format(**e.params)}\n{url}")
     except Exception:
         stat_inc("errors")
         log.exception("Ошибка при обработке %s", url)
-        set_status(status, "❌ Что-то пошло не так при отправке. Попробуй ещё раз позже.")
+        set_status(status, t("st_failed"))
         notify_admin(f"⚠️ Неожиданная ошибка\n{url}\n{traceback.format_exc()[-1500:]}")
     finally:
         if sem_1080:
@@ -1282,7 +1490,7 @@ def graceful_shutdown():
     with _queue_lock:
         unfinished = list(_active_jobs.values())
     for job in unfinished:
-        set_status(job["status"], "♻️ Бот обновляется, загрузка не успела закончиться. Отправь ссылку ещё раз через минуту.")
+        set_status(job["status"], t("st_shutdown_job", job.get("lang", "ru")))
     _shutdown_done.set()
 
 
@@ -1295,11 +1503,9 @@ def handle_sigterm(signum, frame):
 
 def setup_commands():
     try:
-        bot.set_my_commands([
-            BotCommand("start", "🚀 Перезапустить бота"),
-            BotCommand("help", "❓ Как пользоваться"),
-            BotCommand("donate", "☕ Поддержать проект"),
-        ])
+        for lang, code in (("ru", None), ("en", "en")):   # без кода — по умолчанию (русский)
+            commands = [BotCommand(c, t(f"cmd_{c}", lang)) for c in ("start", "help", "donate")]
+            bot.set_my_commands(commands, language_code=code) if code else bot.set_my_commands(commands)
     except Exception:
         log.exception("Не удалось установить команды бота")
 
