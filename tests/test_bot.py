@@ -32,6 +32,7 @@ def clean_state():
     main._last_probe.clear()
     main._shutdown.clear()
     main._shutdown_done.clear()
+    main._ctx.lang = "ru"
     while not main.job_queue.empty():
         main.job_queue.get_nowait()
     yield
@@ -248,6 +249,8 @@ def test_graceful_shutdown_warns_unfinished(monkeypatch):
     main._running_jobs = 0
     main.job_queue.put({"x": 1})   # «задача в очереди» не даёт выйти раньше срока
     main.graceful_shutdown()
+    while not main.job_queue.empty():   # чтобы заглушка не досталась рабочим потокам других тестов
+        main.job_queue.get_nowait()
     assert main._shutdown_done.is_set()
     assert statuses and statuses[0][0] == "STATUS" and "обновляется" in statuses[0][1]
 
@@ -284,3 +287,105 @@ def test_health_endpoint():
         assert urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read() == b"Bot is running!"
     finally:
         server.shutdown()
+
+
+def test_extract_urls_unique_in_order():
+    text = "смотри https://a.com/1, и https://b.com/2! ещё раз https://a.com/1 и (https://c.com/3)"
+    assert main.extract_urls(text) == ["https://a.com/1", "https://b.com/2", "https://c.com/3"]
+    assert main.extract_urls(text, 2) == ["https://a.com/1", "https://b.com/2"]
+    assert main.extract_urls("нет ссылок") == [] and main.extract_urls(None) == []
+    assert main.extract_url("x https://a.com/1 y") == "https://a.com/1"
+
+
+def test_several_links_in_one_message(monkeypatch):
+    replies, threads = [], []
+    monkeypatch.setattr(main.bot, "reply_to", lambda m, text, **k: (replies.append(text), types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=1), message_id=len(replies)))[1])
+    monkeypatch.setattr(main.threading, "Thread", lambda target, args=(), daemon=None: types.SimpleNamespace(
+        start=lambda: threads.append(args)))
+    monkeypatch.setattr(main, "MAX_LINKS", 3)
+    links = " ".join(f"https://example.com/v{i}" for i in range(5))
+    msg = types.SimpleNamespace(text=links, chat=types.SimpleNamespace(type="private"),
+                                from_user=types.SimpleNamespace(id=7, language_code="ru"))
+    main.handle_message(msg)
+    assert [a[1] for a in threads] == [f"https://example.com/v{i}" for i in range(3)]   # только первые три
+    assert sum("Смотрю" in r for r in replies) == 3 and any("первые 3" in r for r in replies)
+
+
+def test_tiktok_and_other_links_mixed(monkeypatch):
+    replies, threads, remembered = [], [], []
+    monkeypatch.setattr(main.bot, "reply_to", lambda m, text, **k: (replies.append(text), types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=1), message_id=len(replies)))[1])
+    monkeypatch.setattr(main.threading, "Thread", lambda target, args=(), daemon=None: types.SimpleNamespace(
+        start=lambda: threads.append(args)))
+    monkeypatch.setattr(main, "remember_url", lambda c, m, u, portrait=False: remembered.append(u))
+    msg = types.SimpleNamespace(text="https://vm.tiktok.com/abc https://example.com/v",
+                                chat=types.SimpleNamespace(type="private"),
+                                from_user=types.SimpleNamespace(id=8, language_code="ru"))
+    main.handle_message(msg)
+    assert remembered == ["https://vm.tiktok.com/abc"] and [a[1] for a in threads] == ["https://example.com/v"]
+
+
+def test_language_choice():
+    U = lambda code: types.SimpleNamespace(language_code=code)
+    assert main.lang_of(U("ru")) == "ru" and main.lang_of(U("uk")) == "ru" and main.lang_of(U(None)) == "ru"
+    assert main.lang_of(U("en")) == "en" and main.lang_of(U("pt-BR")) == "en" and main.lang_of(U("de")) == "en"
+    assert main.lang_of(None) == "ru"
+    main.set_lang(U("en"))
+    assert main.t("need_link") == "Please send a valid link to a video."
+    assert main.UserError("err_audio_big").text().startswith("❌ The audio")
+    assert main.UserError("err_audio_big").text("ru").startswith("❌ Аудио")
+    main.set_lang(U("ru"))
+
+
+def test_translations_are_complete_and_consistent():
+    import string
+    ru, en = main.MESSAGES["ru"], main.MESSAGES["en"]
+    assert set(ru) == set(en)
+    fields = lambda s: {f for _, f, _, _ in string.Formatter().parse(s) if f}
+    for key in ru:
+        assert fields(ru[key]) == fields(en[key]), key
+
+
+def test_english_menu_and_errors():
+    main._ctx.lang = "en"
+    info = {"title": "T", "duration": 65, "portrait": False, "qualities": [(1080, 200e6), (720, 90e6)]}
+    text, markup = main.build_menu(info)
+    assert "Choose quality" in text and "heavy" in text and "Files over 50 MB" in text
+    labels = [b.text for row in markup.keyboard for b in row]
+    assert "🎬 1080p · ~191 MB ⚠️" in labels
+    assert "🎵 MP3 (Audio)" in labels
+    assert "Choose a download format" in main.build_menu(None)[0]
+    assert main.explain_ytdlp_error("Sign in to confirm you're not a bot").text().startswith("❌ YouTube isn't")
+    assert main.explain_ytdlp_error("whatever").notify and not main.explain_ytdlp_error("private video").notify
+    main._ctx.lang = "ru"
+
+
+def test_job_runs_in_language_of_its_owner(monkeypatch):
+    shown = []
+    monkeypatch.setattr(main, "set_status", lambda s, text: shown.append(text))
+    monkeypatch.setattr(main, "notify_admin", lambda text: shown.append("ADMIN:" + text))
+
+    def boom(*a, **k):
+        raise main.UserError("fail_dl")
+
+    monkeypatch.setattr(main, "deliver_generic", boom)
+    job = {"chat_id": 1, "status": "S", "url": "http://example.com/x", "kind": "dl_video",
+           "height": 720, "dim": "height", "lang": "en"}
+    main.run_job(job)
+    assert any(x.startswith("❌ Couldn't download") for x in shown)
+    assert not any(x.startswith("ADMIN:") for x in shown) or main.ADMIN_ID == 0
+
+
+def test_shutdown_message_uses_job_language(monkeypatch):
+    statuses = []
+    monkeypatch.setattr(main, "set_status", lambda s, text: statuses.append(text))
+    monkeypatch.setattr(main.bot, "stop_polling", lambda: None)
+    monkeypatch.setattr(main.time, "sleep", lambda s: None)
+    ticks = iter([0, 100])
+    monkeypatch.setattr(main.time, "monotonic", lambda: next(ticks, 100))
+    main._running_jobs = 0
+    main._active_jobs[1] = {"id": 1, "status": "A", "lang": "en"}
+    main._active_jobs[2] = {"id": 2, "status": "B", "lang": "ru"}
+    main.graceful_shutdown()
+    assert any("The bot is updating" in x for x in statuses) and any("Бот обновляется" in x for x in statuses)
