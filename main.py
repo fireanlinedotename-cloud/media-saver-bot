@@ -7,6 +7,7 @@ import math
 import os
 import queue
 import re
+import signal
 import shutil
 import socket
 import subprocess
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 
 import requests
 import telebot
+from telebot.apihelper import ApiTelegramException
 from telebot.types import (
     BotCommand,
     InlineKeyboardButton,
@@ -65,6 +67,10 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)                        # Telegra
 QUALITY_TIERS = (1080, 720, 480, 360)                                  # какие качества вообще предлагаем
 PROGRESS_MIN_INTERVAL = 3.0                                            # как часто обновляем проценты загрузки, сек
 PROBE_TIMEOUT = 60
+PROBE_COOLDOWN = float(os.getenv("PROBE_COOLDOWN", "2"))               # не чаще одной проверки ссылки в N секунд от человека
+MAX_PENDING_PROBES = int(os.getenv("MAX_PENDING_PROBES", "10"))        # сколько проверок ссылок ждёт одновременно
+KEEPALIVE_URL = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")  # адрес для самопинга (Render задаёт сам)
+KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL", "600"))       # раз в 10 минут, Render усыпляет через 15
 HTTP_TIMEOUT = (5, 30)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -88,6 +94,13 @@ _queue_lock = threading.Lock()
 _running_jobs = 0
 _user_jobs = Counter()
 heavy_1080 = threading.BoundedSemaphore(1)                     # 1080p тяжёлый: не больше одного за раз
+_active_jobs = {}                                              # задачи в очереди и в работе (для сообщения при перезапуске)
+_job_counter = 0
+_last_probe = {}                                               # user_id -> время последней проверки ссылки
+_pending_probes = 0
+_probe_lock = threading.Lock()
+_shutdown = threading.Event()
+_shutdown_done = threading.Event()
 
 
 class UserError(Exception):
@@ -185,6 +198,16 @@ class SimpleHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Bot is running!")
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/health":
+            with _queue_lock:
+                data = {"status": "ok", "running": _running_jobs, "queued": job_queue.qsize(),
+                        "uptime_sec": int(time.time() - STARTED_AT)}
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self._respond(True)
 
     def do_HEAD(self):
@@ -524,16 +547,38 @@ def delete_status(status):
         log.debug("Не удалось удалить статус: %s", e)
 
 
+def with_flood_retry(func, attempts=4):
+    """Telegram отвечает 429, если отправлять слишком часто (например, много частей подряд).
+    В таком случае ждём, сколько он просит, и пробуем снова. Другие ошибки не повторяем,
+    чтобы не отправить один и тот же файл дважды."""
+    for attempt in range(attempts):
+        try:
+            return func()
+        except ApiTelegramException as e:
+            if e.error_code != 429 or attempt == attempts - 1:
+                raise
+            try:
+                wait = int(((e.result_json or {}).get("parameters") or {}).get("retry_after", 5))
+            except (TypeError, ValueError):
+                wait = 5
+            log.warning("Telegram просит подождать %s сек (429)", wait)
+            time.sleep(min(wait + 1, 60))
+
+
 def send_video_file(chat_id, path, caption=None):
     """Отправляет видео и возвращает file_id (для кэша) или None."""
-    with open(path, "rb") as f:
-        msg = bot.send_video(chat_id, f, caption=caption, supports_streaming=True, timeout=300)
+    def _send():
+        with open(path, "rb") as f:
+            return bot.send_video(chat_id, f, caption=caption, supports_streaming=True, timeout=300)
+    msg = with_flood_retry(_send)
     return getattr(getattr(msg, "video", None), "file_id", None)
 
 
 def send_audio_file(chat_id, path):
-    with open(path, "rb") as f:
-        msg = bot.send_audio(chat_id, f, timeout=300)
+    def _send():
+        with open(path, "rb") as f:
+            return bot.send_audio(chat_id, f, timeout=300)
+    msg = with_flood_retry(_send)
     return getattr(getattr(msg, "audio", None), "file_id", None)
 
 
@@ -542,9 +587,9 @@ def resend_cached(chat_id, items):
     try:
         for kind, file_id, caption in items:
             if kind == "audio":
-                bot.send_audio(chat_id, file_id)
+                with_flood_retry(lambda: bot.send_audio(chat_id, file_id))
             else:
-                bot.send_video(chat_id, file_id, caption=caption, supports_streaming=True)
+                with_flood_retry(lambda: bot.send_video(chat_id, file_id, caption=caption, supports_streaming=True))
             if len(items) > 1:
                 time.sleep(1)
         return True
@@ -967,17 +1012,45 @@ def handle_message(message):
         remember_url(sent.chat.id, sent.message_id, url)
         return
 
+    if _shutdown.is_set():
+        bot.reply_to(message, "♻️ Бот перезапускается. Отправь ссылку ещё раз через минуту.")
+        return
+
+    user_id = message.from_user.id if message.from_user else 0
+    now = time.monotonic()
+    with _probe_lock:
+        if now - _last_probe.get(user_id, 0) < PROBE_COOLDOWN:
+            too_fast = True
+        else:
+            too_fast = False
+            _last_probe[user_id] = now
+            if len(_last_probe) > 5000:   # чистим старые записи, чтобы словарь не рос бесконечно
+                for uid in [u for u, t in _last_probe.items() if now - t > 3600]:
+                    del _last_probe[uid]
+    if too_fast:
+        bot.reply_to(message, "⏳ Не так быстро, подожди пару секунд и отправь ссылку ещё раз.")
+        return
+
     sent = bot.reply_to(message, "🔎 Смотрю, какие качества доступны...")
     threading.Thread(target=show_menu, args=(sent, url), daemon=True).start()
 
 
 def show_menu(sent, url):
     """Проверка форматов может занять до минуты, поэтому идёт в своём потоке."""
-    try:
-        info = probe_media(url)
-    except Exception:
-        log.exception("Ошибка при проверке %s", url)
-        info = None
+    global _pending_probes
+    with _probe_lock:
+        overloaded = _pending_probes >= MAX_PENDING_PROBES
+        if not overloaded:
+            _pending_probes += 1
+    info = None
+    if not overloaded:   # слишком много проверок сразу: пропускаем и показываем обычное меню
+        try:
+            info = probe_media(url)
+        except Exception:
+            log.exception("Ошибка при проверке %s", url)
+        finally:
+            with _probe_lock:
+                _pending_probes -= 1
     text, markup = build_menu(info)
     remember_url(sent.chat.id, sent.message_id, url, bool(info and info.get("portrait")))
     try:
@@ -1001,6 +1074,9 @@ def process_download(call):
     user_id = call.from_user.id
     link = get_link(chat_id, prompt_id)
 
+    if _shutdown.is_set():
+        bot.answer_callback_query(call.id, "Бот перезапускается. Попробуй ещё раз через минуту.", show_alert=True)
+        return
     if not link:
         bot.answer_callback_query(call.id, "Ссылка устарела. Отправь её ещё раз.")
         return
@@ -1070,10 +1146,16 @@ def process_download(call):
             with _queue_lock:
                 _user_jobs[user_id] -= 1
             raise
-        job_queue.put({
+        global _job_counter
+        job = {
             "chat_id": chat_id, "status": status, "url": url, "kind": kind,
             "height": height, "dim": dim, "user_id": user_id, "key": key,
-        })
+        }
+        with _queue_lock:
+            _job_counter += 1
+            job["id"] = _job_counter
+            _active_jobs[job["id"]] = job
+        job_queue.put(job)
         queued = True
     except Exception:
         log.exception("Не удалось поставить в очередь %s", url)
@@ -1139,6 +1221,7 @@ def job_worker():
         finally:
             with _queue_lock:
                 _running_jobs -= 1
+                _active_jobs.pop(job.get("id"), None)
                 _user_jobs[job["user_id"]] -= 1
                 if _user_jobs[job["user_id"]] <= 0:
                     del _user_jobs[job["user_id"]]
@@ -1167,6 +1250,49 @@ def ytdlp_updater():
         time.sleep(12 * 60 * 60)
 
 
+def keepalive():
+    """Раз в несколько минут обращается к собственному публичному адресу, чтобы бесплатный Render
+    не усыплял сервис, даже если внешний монитор (UptimeRobot) перестал пинговать."""
+    while not _shutdown.is_set():
+        try:
+            requests.get(KEEPALIVE_URL, timeout=15)
+        except requests.RequestException as e:
+            log.debug("Самопинг не удался: %s", e)
+        _shutdown.wait(KEEPALIVE_INTERVAL)
+
+
+def graceful_shutdown():
+    """Render при обновлении шлёт SIGTERM. Перестаём брать новые сообщения (так новая версия
+    не конфликтует с нами за getUpdates), даём текущим загрузкам шанс закончиться и
+    предупреждаем тех, чьи загрузки не успели."""
+    log.info("Получен сигнал остановки, завершаюсь")
+    try:
+        bot.stop_polling()
+    except Exception:
+        log.exception("Не удалось остановить опрос Telegram")
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with _queue_lock:
+            busy = _running_jobs or job_queue.qsize()
+        if not busy:
+            break
+        time.sleep(1)
+
+    with _queue_lock:
+        unfinished = list(_active_jobs.values())
+    for job in unfinished:
+        set_status(job["status"], "♻️ Бот обновляется, загрузка не успела закончиться. Отправь ссылку ещё раз через минуту.")
+    _shutdown_done.set()
+
+
+def handle_sigterm(signum, frame):
+    if _shutdown.is_set():
+        return
+    _shutdown.set()
+    threading.Thread(target=graceful_shutdown, daemon=True).start()
+
+
 def setup_commands():
     try:
         bot.set_my_commands([
@@ -1188,6 +1314,9 @@ if __name__ == "__main__":
     setup_commands()
     for _ in range(max(1, HEAVY_SLOTS)):
         threading.Thread(target=job_worker, daemon=True).start()
+    if KEEPALIVE_URL and os.getenv("KEEPALIVE", "1") == "1":
+        threading.Thread(target=keepalive, daemon=True).start()
+    signal.signal(signal.SIGTERM, handle_sigterm)
 
     log.info("Бот запущен")
     bot.infinity_polling(
@@ -1195,3 +1324,5 @@ if __name__ == "__main__":
         timeout=20,
         long_polling_timeout=30,
     )
+    if _shutdown.is_set():
+        _shutdown_done.wait(30)   # даём graceful_shutdown договорить, потом выходим
