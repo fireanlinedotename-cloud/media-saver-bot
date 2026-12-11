@@ -72,6 +72,9 @@ MAX_PENDING_PROBES = int(os.getenv("MAX_PENDING_PROBES", "10"))        # ско�
 KEEPALIVE_URL = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")  # адрес для самопинга (Render задаёт сам)
 KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL", "600"))       # раз в 10 минут, Render усыпляет через 15
 MAX_LINKS = int(os.getenv("MAX_LINKS", "3"))                           # сколько ссылок берём из одного сообщения
+TRIM_MAX_SECONDS = int(os.getenv("TRIM_MAX_SECONDS", "300"))           # самый длинный фрагмент, который можно вырезать
+TRIM_SOURCE_MAX = 4 * 3600                                             # из роликов до 4 часов можно вырезать фрагмент
+TRIM_WAIT_SECONDS = 600                                                # сколько ждём, пока человек напишет диапазон
 HTTP_TIMEOUT = (5, 30)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -102,6 +105,9 @@ _pending_probes = 0
 _probe_lock = threading.Lock()
 _shutdown = threading.Event()
 _shutdown_done = threading.Event()
+_banned = {int(x) for x in re.findall(r"\d+", os.getenv("BANNED_IDS", ""))}   # заблокированные ID (плюс команда /ban)
+_trim_wait = {}                                                # (chat_id, user_id) -> ссылка, для которой ждём диапазон
+_trim_lock = threading.Lock()
 
 
 class UserError(Exception):
@@ -204,6 +210,14 @@ MESSAGES = {
         "btn_mp3": "🎵 MP3 (Аудио)",
         "size_mb": "~{n} МБ",
         "size_gb": "~{n:.1f} ГБ",
+        "btn_trim": "✂️ Фрагмент",
+        "trim_ask": "✂️ Напиши, какой кусок нужен, в формате <code>0:30-1:15</code> (начало-конец). "
+                    "Максимум {max} мин. Чтобы отменить, отправь другую ссылку.",
+        "trim_bad": "Не понял. Напиши так: <code>0:30-1:15</code> (минуты:секунды, начало-конец).",
+        "trim_order": "Конец должен быть позже начала. Например: <code>0:30-1:15</code>.",
+        "trim_long": "Фрагмент слишком длинный: максимум {max} мин.",
+        "trim_beyond": "Фрагмент начинается за пределами ролика, а он длится {duration}.",
+        "al_banned": "🚫 Доступ ограничен.",
         "cmd_start": "🚀 Перезапустить бота",
         "cmd_help": "❓ Как пользоваться",
         "cmd_donate": "☕ Поддержать проект",
@@ -286,6 +300,14 @@ MESSAGES = {
         "btn_mp3": "🎵 MP3 (Audio)",
         "size_mb": "~{n} MB",
         "size_gb": "~{n:.1f} GB",
+        "btn_trim": "✂️ Clip",
+        "trim_ask": "✂️ Send the part you need as <code>0:30-1:15</code> (start-end). "
+                    "Up to {max} min. To cancel, send another link.",
+        "trim_bad": "I didn't get that. Write it like <code>0:30-1:15</code> (minutes:seconds, start-end).",
+        "trim_order": "The end must be later than the start. For example: <code>0:30-1:15</code>.",
+        "trim_long": "The clip is too long: {max} min at most.",
+        "trim_beyond": "The clip starts after the end of the video, which is {duration} long.",
+        "al_banned": "🚫 Access restricted.",
         "cmd_start": "🚀 Restart the bot",
         "cmd_help": "❓ How to use",
         "cmd_donate": "☕ Support the project",
@@ -322,9 +344,9 @@ _in_progress = set()
 _in_progress_lock = threading.Lock()
 
 
-def remember_url(chat_id, message_id, url, portrait=False):
+def remember_url(chat_id, message_id, url, portrait=False, duration=None):
     with _urls_lock:
-        _urls[(chat_id, message_id)] = {"url": url, "portrait": portrait}
+        _urls[(chat_id, message_id)] = {"url": url, "portrait": portrait, "duration": duration}
         while len(_urls) > _URLS_MAX:
             _urls.popitem(last=False)
 
@@ -340,8 +362,10 @@ _cache_lock = threading.Lock()
 _CACHE_MAX = 500
 
 
-def cache_mode(kind, height):
-    return "audio" if kind == "dl_audio" else f"v{height}"
+def cache_mode(kind, height, section=None):
+    if kind == "dl_audio":
+        return "audio"
+    return f"v{height}_{section[0]}-{section[1]}" if section else f"v{height}"
 
 
 def cache_get(url, mode):
@@ -367,6 +391,7 @@ def cache_drop(url, mode):
 # --- Простая статистика (живёт до перезапуска сервиса) ---
 _stats = Counter()
 _stats_hosts = Counter()
+_stats_users = Counter()
 _stats_lock = threading.Lock()
 STARTED_AT = time.time()
 
@@ -379,6 +404,18 @@ def stat_inc(name, url=None):
             if host.startswith("www."):
                 host = host[4:]
             _stats_hosts[host] += 1
+
+
+def stat_user(user_id):
+    with _stats_lock:
+        _stats_users[user_id] += 1
+        if len(_stats_users) > 2000:   # не даём словарю расти бесконечно
+            for uid, _ in _stats_users.most_common()[1000:]:
+                del _stats_users[uid]
+
+
+def is_banned(user):
+    return bool(user) and getattr(user, "id", None) in _banned
 
 
 def notify_admin(text):
@@ -877,23 +914,27 @@ def _height_steps(first):
     return [first] + [h for h in (720, 480, 360) if MIN_HEIGHT <= h < first]
 
 
-def _fetch(workdir, url, height, max_filesize, deadline, dim="height", on_progress=None):
-    cmd = ytdlp_base_cmd(workdir)
+def _fetch(workdir, url, height, max_filesize, deadline, dim="height", on_progress=None, section=None):
+    cmd = ytdlp_base_cmd(workdir, TRIM_SOURCE_MAX if section else None)
     if on_progress:
         cmd += PROGRESS_FLAGS
+    if section:
+        # качаем только нужный кусок; границы режем точно (перекодируется лишь он)
+        cmd += ["--download-sections", f"*{section[0]}-{section[1]}", "--force-keyframes-at-cuts"]
     cmd += [
         "-f", f"bv*[{dim}<={height}]+ba/b[{dim}<={height}]/b",
         "-S", "res,vcodec:h264,acodec:aac",
         "--merge-output-format", "mp4",
-        "--max-filesize", max_filesize,
-        "--", url,
     ]
+    if max_filesize and not section:   # размер всего ролика к фрагменту не относится
+        cmd += ["--max-filesize", max_filesize]
+    cmd += ["--", url]
     proc = run_ytdlp(cmd, deadline, on_progress)
     text = _output_text(proc)
     return pick_output(workdir), text, proc.returncode
 
 
-def download_video(workdir, url, deadline, height=None, dim="height", on_progress=None):
+def download_video(workdir, url, deadline, height=None, dim="height", on_progress=None, section=None):
     """Скачивает видео в выбранном качестве (по умолчанию TARGET_HEIGHT).
 
     1. Если видео помещается в лимит Telegram, возвращаем один небольшой файл.
@@ -901,6 +942,13 @@ def download_video(workdir, url, deadline, height=None, dim="height", on_progres
     3. Если и так слишком большое, понижаем качество, пока не влезет в SPLIT_MAX_MB.
     """
     steps = _height_steps(height or TARGET_HEIGHT)
+
+    if section:
+        path, text, code = _fetch(workdir, url, steps[0], None, deadline, dim, on_progress, section)
+        if path:
+            return path
+        log.error("yt-dlp код %s для %s (фрагмент): %s", code, url, text[-1500:])
+        raise explain_ytdlp_error(text)
 
     path, text, code = _fetch(workdir, url, steps[0], FIT_MAX_FILESIZE, deadline, dim, on_progress)
     if path:
@@ -963,13 +1011,13 @@ def split_video(path, workdir, on_start=None):
     raise UserError("fail_split_size")
 
 
-def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="height"):
+def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="height", section=None):
     if not is_public_url(url):
         raise UserError("err_link_unavailable")
 
     deadline = time.monotonic() + YTDLP_TIMEOUT
     on_progress = make_progress(status)
-    mode = cache_mode(kind, height or TARGET_HEIGHT)
+    mode = cache_mode(kind, height or TARGET_HEIGHT, section)
 
     if kind == "dl_audio":
         cmd = ytdlp_base_cmd(workdir) + PROGRESS_FLAGS + [
@@ -991,7 +1039,7 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
             cache_put(url, mode, [("audio", file_id, None)])
         return
 
-    path = download_video(workdir, url, deadline, height, dim, on_progress)
+    path = download_video(workdir, url, deadline, height, dim, on_progress, section)
 
     if os.path.getsize(path) <= MAX_UPLOAD_BYTES:
         set_status(status, t("st_sending_video"))
@@ -1016,6 +1064,8 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
 # --- Обработчики Telegram ---
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    if is_banned(message.from_user):
+        return
     set_lang(message.from_user)
     bot.reply_to(message, t("welcome", max_links=MAX_LINKS), parse_mode="HTML")
 
@@ -1033,6 +1083,7 @@ def send_stats(message):
     with _stats_lock:
         s = dict(_stats)
         top = _stats_hosts.most_common(5)
+        users = _stats_users.most_common(5)
     with _cache_lock:
         cached = len(_cache)
     up = int(time.time() - STARTED_AT)
@@ -1046,11 +1097,43 @@ def send_stats(message):
     ]
     if top:
         lines.append("Сайты: " + ", ".join(f"{h} ({n})" for h, n in top))
+    if users:
+        lines.append("Самые активные (ID: запросов): " + ", ".join(f"{u} ({n})" for u, n in users))
+    if _banned:
+        lines.append(f"Заблокировано: {len(_banned)}")
     bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["ban", "unban", "banned"])
+def admin_ban(message):
+    """Только для владельца: /ban ID, /unban ID, /banned. Блокировка живёт до перезапуска;
+    чтобы сделать её постоянной, впиши ID в переменную BANNED_IDS на Render (через запятую)."""
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    cmd = parts[0].split("@")[0].lower()
+    if cmd == "/banned":
+        bot.reply_to(message, "Заблокированы: " + (", ".join(map(str, sorted(_banned))) or "никто"))
+        return
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.reply_to(message, f"Напиши так: {cmd} 123456789 (ID человека)")
+        return
+    uid = int(parts[1])
+    if cmd == "/ban":
+        if uid == ADMIN_ID:
+            bot.reply_to(message, "Себя заблокировать нельзя.")
+            return
+        _banned.add(uid)
+        bot.reply_to(message, f"🚫 {uid} заблокирован до перезапуска. Чтобы навсегда, добавь ID в BANNED_IDS на Render.")
+    else:
+        _banned.discard(uid)
+        bot.reply_to(message, f"✅ {uid} разблокирован. Если он есть в BANNED_IDS на Render, удали его и оттуда.")
 
 
 @bot.message_handler(commands=["donate"])
 def send_donate(message):
+    if is_banned(message.from_user):
+        return
     set_lang(message.from_user)
     markup = InlineKeyboardMarkup()
     markup.add(InlineKeyboardButton(t("donate_button"), url=LINKNI_URL))
@@ -1061,6 +1144,9 @@ def send_donate(message):
 @bot.inline_handler(func=lambda query: len(query.query) > 0)
 def query_text(inline_query):
     try:
+        if is_banned(inline_query.from_user):
+            bot.answer_inline_query(inline_query.id, [])
+            return
         set_lang(inline_query.from_user)
         url = extract_url(inline_query.query)
         if not url:
@@ -1155,6 +1241,35 @@ def format_size(num_bytes):
     return t("size_gb", n=mb / 1024) if mb >= 1024 else t("size_mb", n=max(1, round(mb)))
 
 
+_RANGE_RE = re.compile(r"\s*(\d+(?::\d+){0,2})\s*[-–—]\s*(\d+(?::\d+){0,2})\s*")
+
+
+def _to_seconds(text):
+    secs = 0
+    for part in text.split(":"):
+        secs = secs * 60 + int(part)
+    return secs
+
+
+def parse_range(text, duration=None):
+    """«0:30-1:15», «1:02:03-1:05:00» или «30-75» (секунды) -> ((начало, конец), None) либо (None, ключ ошибки)."""
+    m = _RANGE_RE.fullmatch(text or "")
+    if not m:
+        return None, "trim_bad"
+    start, end = _to_seconds(m.group(1)), _to_seconds(m.group(2))
+    if end <= start:
+        return None, "trim_order"
+    if end - start > TRIM_MAX_SECONDS:
+        return None, "trim_long"
+    if duration:
+        if start >= duration:
+            return None, "trim_beyond"
+        end = min(end, int(duration))   # конец дальше конца ролика: просто берём до конца
+        if end <= start:
+            return None, "trim_beyond"
+    return (start, end), None
+
+
 def build_menu(info):
     """Текст и кнопки выбора. Качества показываем только те, что реально есть у ролика."""
     markup = InlineKeyboardMarkup()
@@ -1178,6 +1293,7 @@ def build_menu(info):
             buttons.append(InlineKeyboardButton(label, callback_data=f"dl_q{height}"))
         markup.add(*buttons)
         markup.add(InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"))
+        markup.add(InlineKeyboardButton(t("btn_trim"), callback_data="dl_trim"))
         lines.append("")
         lines.append(t("menu_split_note"))
         if any(h >= 1000 for h, _ in info["qualities"]):
@@ -1193,10 +1309,23 @@ def build_menu(info):
 
 @bot.message_handler(content_types=["text"])
 def handle_message(message):
+    if is_banned(message.from_user):
+        return
     lang = set_lang(message.from_user)
     all_urls = extract_urls(message.text)
-    if not all_urls:
-        if message.chat.type == "private":
+    wait_key = (message.chat.id, message.from_user.id if message.from_user else 0)
+    if all_urls:
+        with _trim_lock:
+            _trim_wait.pop(wait_key, None)   # новая ссылка отменяет ожидание диапазона
+    else:
+        with _trim_lock:
+            wait = _trim_wait.get(wait_key)
+            if wait and time.monotonic() - wait["ts"] > TRIM_WAIT_SECONDS:
+                del _trim_wait[wait_key]
+                wait = None
+        if wait:
+            handle_trim_range(message, wait, wait_key, lang)
+        elif message.chat.type == "private":
             bot.reply_to(message, t("need_link"))
         return
     urls = all_urls[:MAX_LINKS]
@@ -1240,6 +1369,79 @@ def handle_message(message):
         threading.Thread(target=show_menu, args=(sent, url, lang), daemon=True).start()
 
 
+def handle_trim_range(message, wait, wait_key, lang):
+    section, err = parse_range(message.text, wait.get("duration"))
+    if err:
+        bot.reply_to(message, t(err, max=TRIM_MAX_SECONDS // 60, duration=format_duration(wait.get("duration")) or "?"),
+                     parse_mode="HTML")
+        return
+    with _trim_lock:
+        _trim_wait.pop(wait_key, None)
+    enqueue_trim(message, wait, section, lang)
+
+
+def enqueue_trim(message, wait, section, lang):
+    """Ставит в очередь скачивание фрагмента (качество по умолчанию, чтобы укладываться в лимит Telegram)."""
+    global _job_counter
+    chat_id, user_id, url = message.chat.id, message.from_user.id, wait["url"]
+    with _queue_lock:
+        if _user_jobs[user_id] >= MAX_USER_JOBS:
+            reason = t("al_user_limit", n=MAX_USER_JOBS)
+        elif job_queue.qsize() >= MAX_QUEUE:
+            reason = t("al_queue_full")
+        else:
+            reason = None
+            _user_jobs[user_id] += 1
+            ahead = job_queue.qsize() + _running_jobs
+    if reason:
+        bot.reply_to(message, reason)
+        return
+    stat_inc("requests", url)
+    try:
+        text = t("st_queued", n=ahead - HEAVY_SLOTS + 1) if ahead >= HEAVY_SLOTS else t("st_starting")
+        status = bot.send_message(chat_id, text)
+    except Exception:
+        with _queue_lock:
+            _user_jobs[user_id] -= 1
+        raise
+    job = {
+        "chat_id": chat_id, "status": status, "url": url, "kind": "dl_video", "height": TARGET_HEIGHT,
+        "dim": "width" if wait.get("portrait") else "height", "user_id": user_id,
+        "key": (chat_id, "trim", user_id), "lang": lang, "section": section,
+    }
+    with _queue_lock:
+        _job_counter += 1
+        job["id"] = _job_counter
+        _active_jobs[job["id"]] = job
+    job_queue.put(job)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "dl_trim")
+def trim_prompt(call):
+    set_lang(call.from_user)
+    chat_id, prompt_id = call.message.chat.id, call.message.message_id
+    if is_banned(call.from_user):
+        bot.answer_callback_query(call.id, t("al_banned"), show_alert=True)
+        return
+    if _shutdown.is_set():
+        bot.answer_callback_query(call.id, t("al_restarting"), show_alert=True)
+        return
+    link = get_link(chat_id, prompt_id)
+    if not link:
+        bot.answer_callback_query(call.id, t("al_expired"))
+        return
+    now = time.monotonic()
+    with _trim_lock:
+        if len(_trim_wait) > 1000:   # чистим просроченные ожидания
+            for k in [k for k, v in _trim_wait.items() if now - v["ts"] > TRIM_WAIT_SECONDS]:
+                del _trim_wait[k]
+        _trim_wait[(chat_id, call.from_user.id)] = {
+            "url": link["url"], "portrait": link.get("portrait"), "duration": link.get("duration"), "ts": now,
+        }
+    bot.answer_callback_query(call.id)
+    bot.send_message(chat_id, t("trim_ask", max=TRIM_MAX_SECONDS // 60), parse_mode="HTML")
+
+
 def show_menu(sent, url, lang=None):
     """Проверка форматов может занять до минуты, поэтому идёт в своём потоке."""
     global _pending_probes
@@ -1258,7 +1460,8 @@ def show_menu(sent, url, lang=None):
             with _probe_lock:
                 _pending_probes -= 1
     text, markup = build_menu(info)
-    remember_url(sent.chat.id, sent.message_id, url, bool(info and info.get("portrait")))
+    remember_url(sent.chat.id, sent.message_id, url, bool(info and info.get("portrait")),
+                 info.get("duration") if info else None)
     try:
         bot.edit_message_text(
             text, chat_id=sent.chat.id, message_id=sent.message_id,
@@ -1276,6 +1479,9 @@ def _is_download_callback(call):
 @bot.callback_query_handler(func=_is_download_callback)
 def process_download(call):
     lang = set_lang(call.from_user)
+    if is_banned(call.from_user):
+        bot.answer_callback_query(call.id, t("al_banned"), show_alert=True)
+        return
     chat_id = call.message.chat.id
     prompt_id = call.message.message_id
     user_id = call.from_user.id
@@ -1304,6 +1510,7 @@ def process_download(call):
             return
         _in_progress.add(key)
 
+    stat_user(user_id)
     queued = False
     try:
         mode = cache_mode(kind, height)
@@ -1391,7 +1598,7 @@ def run_job(job):
         if is_tiktok(url):
             deliver_tiktok(chat_id, status, url, kind, workdir, height)
         else:
-            deliver_generic(chat_id, status, url, kind, workdir, height, dim)
+            deliver_generic(chat_id, status, url, kind, workdir, height, dim, job.get("section"))
 
         stat_inc("ok")
         delete_status(status)
