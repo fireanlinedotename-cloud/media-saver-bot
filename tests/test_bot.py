@@ -33,6 +33,9 @@ def clean_state():
     main._shutdown.clear()
     main._shutdown_done.clear()
     main._ctx.lang = "ru"
+    main._banned.clear()
+    main._trim_wait.clear()
+    main._stats_users.clear()
     while not main.job_queue.empty():
         main.job_queue.get_nowait()
     yield
@@ -61,7 +64,7 @@ def test_probe_lists_only_real_qualities(monkeypatch):
     text, markup = main.build_menu(r)
     assert "1080p" in text and "⚠️" in text and "&lt;b&gt;" in text and "1:02:05" in text
     data = [b.callback_data for row in markup.keyboard for b in row]
-    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio"]
+    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio", "dl_trim"]
 
 
 def test_probe_does_not_invent_1080(monkeypatch):
@@ -261,7 +264,7 @@ def test_probe_cooldown_and_pending_limit(monkeypatch):
         chat=types.SimpleNamespace(id=1), message_id=len(replies)))[1])
     monkeypatch.setattr(main.threading, "Thread", lambda target, args=(), daemon=None: types.SimpleNamespace(
         start=lambda: threads.append(args)))
-    msg = types.SimpleNamespace(text="https://example.com/v", chat=types.SimpleNamespace(type="private"),
+    msg = types.SimpleNamespace(text="https://example.com/v", chat=types.SimpleNamespace(type="private", id=1),
                                 from_user=types.SimpleNamespace(id=5))
     main.handle_message(msg)
     main.handle_message(msg)
@@ -305,7 +308,7 @@ def test_several_links_in_one_message(monkeypatch):
         start=lambda: threads.append(args)))
     monkeypatch.setattr(main, "MAX_LINKS", 3)
     links = " ".join(f"https://example.com/v{i}" for i in range(5))
-    msg = types.SimpleNamespace(text=links, chat=types.SimpleNamespace(type="private"),
+    msg = types.SimpleNamespace(text=links, chat=types.SimpleNamespace(type="private", id=1),
                                 from_user=types.SimpleNamespace(id=7, language_code="ru"))
     main.handle_message(msg)
     assert [a[1] for a in threads] == [f"https://example.com/v{i}" for i in range(3)]   # только первые три
@@ -320,7 +323,7 @@ def test_tiktok_and_other_links_mixed(monkeypatch):
         start=lambda: threads.append(args)))
     monkeypatch.setattr(main, "remember_url", lambda c, m, u, portrait=False: remembered.append(u))
     msg = types.SimpleNamespace(text="https://vm.tiktok.com/abc https://example.com/v",
-                                chat=types.SimpleNamespace(type="private"),
+                                chat=types.SimpleNamespace(type="private", id=1),
                                 from_user=types.SimpleNamespace(id=8, language_code="ru"))
     main.handle_message(msg)
     assert remembered == ["https://vm.tiktok.com/abc"] and [a[1] for a in threads] == ["https://example.com/v"]
@@ -389,3 +392,101 @@ def test_shutdown_message_uses_job_language(monkeypatch):
     main._active_jobs[2] = {"id": 2, "status": "B", "lang": "ru"}
     main.graceful_shutdown()
     assert any("The bot is updating" in x for x in statuses) and any("Бот обновляется" in x for x in statuses)
+
+
+# ---------- фрагмент и /ban ----------
+
+@pytest.mark.parametrize("text,expected", [
+    ("0:30-1:15", (30, 75)), ("30-75", (30, 75)), ("1:02:03 – 1:05:00", (3723, 3900)), (" 0:10 - 0:20 ", (10, 20)),
+])
+def test_parse_range_ok(text, expected):
+    assert main.parse_range(text) == (expected, None)
+
+
+@pytest.mark.parametrize("text,err,duration", [
+    ("привет", "trim_bad", None), ("1:00", "trim_bad", None), ("1:15-0:30", "trim_order", None),
+    ("0:00-10:00", "trim_long", None), ("5:00-5:30", "trim_beyond", 120),
+])
+def test_parse_range_errors(text, err, duration):
+    assert main.parse_range(text, duration) == (None, err)
+
+
+def test_parse_range_end_clamped_to_duration():
+    assert main.parse_range("0:30-2:00", 100) == ((30, 100), None)
+
+
+def _capture(monkeypatch):
+    out = []
+    monkeypatch.setattr(main.bot, "reply_to", lambda m, text, **k: out.append(text))
+    monkeypatch.setattr(main.bot, "send_message", lambda chat, text, **k: (out.append(text), types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=chat), message_id=99))[1])
+    monkeypatch.setattr(main.bot, "answer_callback_query", lambda *a, **k: out.append(("cb", a[1:] , k)))
+    return out
+
+
+def test_trim_flow_queues_job_with_section(monkeypatch):
+    out = _capture(monkeypatch)
+    main.remember_url(1, 10, "https://example.com/v", False, 600)
+    main.trim_prompt(make_call(5, 10, "dl_trim"))
+    assert (1, 5) in main._trim_wait and any("0:30-1:15" in str(x) for x in out)
+    msg = types.SimpleNamespace(text="0:30-1:15", chat=types.SimpleNamespace(type="private", id=1),
+                                from_user=types.SimpleNamespace(id=5, language_code="ru"))
+    main.handle_message(msg)
+    job = main.job_queue.get_nowait()
+    assert job["section"] == (30, 75) and job["url"] == "https://example.com/v" and job["kind"] == "dl_video"
+    assert (1, 5) not in main._trim_wait
+
+
+def test_trim_bad_range_keeps_waiting_and_link_cancels(monkeypatch):
+    out = _capture(monkeypatch)
+    main._trim_wait[(1, 5)] = {"url": "https://example.com/v", "portrait": False, "duration": 600, "ts": time.monotonic()}
+    mk = lambda text: types.SimpleNamespace(text=text, chat=types.SimpleNamespace(type="private", id=1),
+                                            from_user=types.SimpleNamespace(id=5, language_code="ru"))
+    main.handle_message(mk("ерунда"))
+    assert (1, 5) in main._trim_wait and main.job_queue.empty() and any("Не понял" in str(x) for x in out)
+    monkeypatch.setattr(main.threading, "Thread", lambda target, args=(), daemon=None: types.SimpleNamespace(start=lambda: None))
+    main.handle_message(mk("https://example.com/other"))
+    assert (1, 5) not in main._trim_wait
+
+
+def test_trim_cache_mode_and_command(monkeypatch, tmp_path):
+    assert main.cache_mode("dl_video", 720, (30, 75)) == "v720_30-75"
+    assert main.cache_mode("dl_video", 720) == "v720"
+    seen = {}
+    monkeypatch.setattr(main, "run_ytdlp", lambda cmd, deadline, on_progress=None: (
+        seen.setdefault("cmd", cmd), types.SimpleNamespace(stdout="", stderr="", returncode=1))[1])
+    main._fetch(str(tmp_path), "https://example.com/v", 720, "50M", time.monotonic() + 100, "height", None, (30, 75))
+    cmd = seen["cmd"]
+    assert "--download-sections" in cmd and "*30-75" in cmd and "--max-filesize" not in cmd
+
+
+def test_ban_commands_admin_only_and_effects(monkeypatch):
+    out = _capture(monkeypatch)
+    monkeypatch.setattr(main, "ADMIN_ID", 1000)
+    cmd = lambda uid, text: types.SimpleNamespace(text=text, from_user=types.SimpleNamespace(id=uid),
+                                                  chat=types.SimpleNamespace(type="private", id=uid))
+    main.admin_ban(cmd(2, "/ban 42"))
+    assert 42 not in main._banned
+    main.admin_ban(cmd(1000, "/ban 42"))
+    assert 42 in main._banned
+    main.admin_ban(cmd(1000, "/ban 1000"))
+    assert 1000 not in main._banned
+    out.clear()
+    main.handle_message(types.SimpleNamespace(text="https://example.com/v", chat=types.SimpleNamespace(type="private", id=42),
+                                              from_user=types.SimpleNamespace(id=42, language_code="ru")))
+    assert out == []
+    main.process_download(make_call(42, 5))
+    assert main.job_queue.empty() and any(isinstance(x, tuple) and "Доступ" in str(x) for x in out)
+    main.admin_ban(cmd(1000, "/unban 42"))
+    assert 42 not in main._banned
+
+
+def test_stats_lists_active_users(monkeypatch):
+    out = _capture(monkeypatch)
+    monkeypatch.setattr(main, "ADMIN_ID", 1000)
+    main.stat_user(111)
+    main.stat_user(111)
+    main.stat_user(222)
+    main.send_stats(types.SimpleNamespace(text="/stats", from_user=types.SimpleNamespace(id=1000),
+                                          chat=types.SimpleNamespace(type="private", id=1000)))
+    assert any("111 (2)" in str(x) for x in out)
