@@ -512,7 +512,7 @@ SNAKE_HTML = r"""<!doctype html>
   var best = 0;
   try { best = parseInt(localStorage.getItem("snake_best") || "0", 10) || 0; } catch (e) {}
   elBest.textContent = best;
-  var snake, dir, next, food, score, timer, running = false;
+  var snake, dir, next, queue = [], food, score, timer, running = false;
 
   function place() {
     for (;;) {
@@ -523,7 +523,7 @@ SNAKE_HTML = r"""<!doctype html>
   function start() {
     var m = Math.floor(N / 2);
     snake = [{ x: m, y: m }, { x: m - 1, y: m }, { x: m - 2, y: m }];
-    dir = { x: 1, y: 0 }; next = dir; score = 0; elScore.textContent = 0;
+    dir = { x: 1, y: 0 }; next = dir; queue = []; score = 0; elScore.textContent = 0;
     food = place(); running = true; over.classList.remove("show");
     clearInterval(timer); timer = setInterval(tick, 120); draw();
   }
@@ -534,6 +534,7 @@ SNAKE_HTML = r"""<!doctype html>
     over.classList.add("show");
   }
   function tick() {
+    if (queue.length) next = queue.shift();
     dir = next;
     var h = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
     if (h.x < 0 || h.y < 0 || h.x >= N || h.y >= N) return finish();
@@ -552,7 +553,11 @@ SNAKE_HTML = r"""<!doctype html>
       ctx.fillRect(s.x * S + 1, s.y * S + 1, S - 2, S - 2);
     });
   }
-  function turn(x, y) { if (x !== -dir.x || y !== -dir.y) next = { x: x, y: y }; }
+  function turn(x, y) {
+    var last = queue.length ? queue[queue.length - 1] : next;
+    if ((x === last.x && y === last.y) || (x === -last.x && y === -last.y)) return;
+    if (queue.length < 2) queue.push({ x: x, y: y });
+  }
   document.addEventListener("keydown", function (e) {
     var k = e.key;
     if (k === "ArrowUp" || k === "w") turn(0, -1); else if (k === "ArrowDown" || k === "s") turn(0, 1);
@@ -560,12 +565,15 @@ SNAKE_HTML = r"""<!doctype html>
     else return;
     e.preventDefault();
   });
-  var sx = 0, sy = 0;
+  // Управление одним пальцем: не отрывая его, можно водить в любую сторону.
+  // Каждый раз, когда палец прошёл ~16 px от опорной точки, берём направление и переносим опору.
+  var sx = 0, sy = 0, STEP = 16;
   document.addEventListener("touchstart", function (e) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
-  document.addEventListener("touchend", function (e) {
-    var t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
-    if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+  document.addEventListener("touchmove", function (e) {
+    var t = e.touches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < STEP) return;
     if (Math.abs(dx) > Math.abs(dy)) turn(dx > 0 ? 1 : -1, 0); else turn(0, dy > 0 ? 1 : -1);
+    sx = t.clientX; sy = t.clientY;
   }, { passive: true });
   document.getElementById("go").addEventListener("click", start);
   snake = [{ x: 10, y: 10 }]; dir = { x: 1, y: 0 }; food = { x: 14, y: 10 }; draw();
