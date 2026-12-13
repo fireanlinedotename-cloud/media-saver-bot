@@ -30,6 +30,7 @@ from telebot.types import (
     InlineQueryResultArticle,
     InputMediaPhoto,
     InputTextMessageContent,
+    WebAppInfo,
 )
 
 logging.basicConfig(
@@ -210,6 +211,7 @@ MESSAGES = {
         "btn_mp3": "🎵 MP3 (Аудио)",
         "size_mb": "~{n} МБ",
         "size_gb": "~{n:.1f} ГБ",
+        "btn_snake": "🐍 Змейка, пока жду",
         "btn_trim": "✂️ Фрагмент",
         "trim_ask": "✂️ Напиши, какой кусок нужен, в формате <code>0:30-1:15</code> (начало-конец). "
                     "Максимум {max} мин. Чтобы отменить, отправь другую ссылку.",
@@ -300,6 +302,7 @@ MESSAGES = {
         "btn_mp3": "🎵 MP3 (Audio)",
         "size_mb": "~{n} MB",
         "size_gb": "~{n:.1f} GB",
+        "btn_snake": "🐍 Play Snake while you wait",
         "btn_trim": "✂️ Clip",
         "trim_ask": "✂️ Send the part you need as <code>0:30-1:15</code> (start-end). "
                     "Up to {max} min. To cancel, send another link.",
@@ -441,6 +444,13 @@ class SimpleHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Bot is running!")
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/snake":
+            body = SNAKE_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.split("?")[0] == "/health":
             with _queue_lock:
                 data = {"status": "ok", "running": _running_jobs, "queued": job_queue.qsize(),
@@ -458,6 +468,124 @@ class SimpleHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+SNAKE_HTML = r"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Змейка</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { --bg:#10151c; --panel:#223044; --fg:#e8eef5; --muted:#8a97a6; --accent:#4cd964; --food:#ff5a5f; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif;
+    overflow:hidden; touch-action:none; user-select:none; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:16px; }
+  .bar { width:min(92vw,420px); display:flex; justify-content:space-between; font-size:18px; }
+  .bar span b { color:var(--accent); }
+  .wrap { position:relative; width:min(92vw,420px); aspect-ratio:1/1; }
+  canvas { width:100%; height:100%; background:var(--panel); border-radius:12px; display:block; }
+  .over { position:absolute; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center;
+    gap:10px; background:rgba(16,21,28,.82); border-radius:12px; text-align:center; }
+  .over.show { display:flex; }
+  .over h2 { margin:0; font-size:24px; }
+  button { background:var(--accent); color:#0b1a0e; border:0; border-radius:10px; padding:10px 22px; font-size:17px; font-weight:600; }
+  .hint { color:var(--muted); font-size:14px; text-align:center; }
+</style>
+</head>
+<body>
+<div class="bar"><span>Счёт: <b id="score">0</b></span><span>Рекорд: <b id="best">0</b></span></div>
+<div class="wrap">
+  <canvas id="c" width="420" height="420"></canvas>
+  <div class="over" id="over"><h2 id="title">Змейка</h2><div id="msg" class="hint">Свайпай или жми стрелки</div>
+    <button id="go">Играть</button></div>
+</div>
+<div class="hint">Пока видео скачивается, можно зарубиться 🐍</div>
+<script>
+(function () {
+  try { var tg = window.Telegram && window.Telegram.WebApp; if (tg) { tg.ready(); tg.expand(); } } catch (e) {}
+  var N = 21, S = 20, cv = document.getElementById("c"), ctx = cv.getContext("2d");
+  var elScore = document.getElementById("score"), elBest = document.getElementById("best");
+  var over = document.getElementById("over"), title = document.getElementById("title"), msg = document.getElementById("msg");
+  var best = 0;
+  try { best = parseInt(localStorage.getItem("snake_best") || "0", 10) || 0; } catch (e) {}
+  elBest.textContent = best;
+  var snake, dir, next, food, score, timer, running = false;
+
+  function place() {
+    for (;;) {
+      var p = { x: Math.floor(Math.random() * N), y: Math.floor(Math.random() * N) };
+      if (!snake.some(function (s) { return s.x === p.x && s.y === p.y; })) return p;
+    }
+  }
+  function start() {
+    var m = Math.floor(N / 2);
+    snake = [{ x: m, y: m }, { x: m - 1, y: m }, { x: m - 2, y: m }];
+    dir = { x: 1, y: 0 }; next = dir; score = 0; elScore.textContent = 0;
+    food = place(); running = true; over.classList.remove("show");
+    clearInterval(timer); timer = setInterval(tick, 120); draw();
+  }
+  function finish() {
+    running = false; clearInterval(timer);
+    if (score > best) { best = score; elBest.textContent = best; try { localStorage.setItem("snake_best", String(best)); } catch (e) {} }
+    title.textContent = "Конец игры"; msg.textContent = "Счёт: " + score; document.getElementById("go").textContent = "Ещё раз";
+    over.classList.add("show");
+  }
+  function tick() {
+    dir = next;
+    var h = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+    if (h.x < 0 || h.y < 0 || h.x >= N || h.y >= N) return finish();
+    var ate = h.x === food.x && h.y === food.y;
+    if (snake.some(function (s, i) { return s.x === h.x && s.y === h.y && (ate || i < snake.length - 1); })) return finish();
+    snake.unshift(h);
+    if (ate) { score++; elScore.textContent = score; food = place(); } else { snake.pop(); }
+    draw();
+  }
+  function draw() {
+    ctx.fillStyle = "#223044"; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = "#ff5a5f"; ctx.beginPath();
+    ctx.arc(food.x * S + S / 2, food.y * S + S / 2, S / 2 - 3, 0, 7); ctx.fill();
+    snake.forEach(function (s, i) {
+      ctx.fillStyle = i === 0 ? "#7dff8f" : "#4cd964";
+      ctx.fillRect(s.x * S + 1, s.y * S + 1, S - 2, S - 2);
+    });
+  }
+  function turn(x, y) { if (x !== -dir.x || y !== -dir.y) next = { x: x, y: y }; }
+  document.addEventListener("keydown", function (e) {
+    var k = e.key;
+    if (k === "ArrowUp" || k === "w") turn(0, -1); else if (k === "ArrowDown" || k === "s") turn(0, 1);
+    else if (k === "ArrowLeft" || k === "a") turn(-1, 0); else if (k === "ArrowRight" || k === "d") turn(1, 0);
+    else return;
+    e.preventDefault();
+  });
+  var sx = 0, sy = 0;
+  document.addEventListener("touchstart", function (e) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
+  document.addEventListener("touchend", function (e) {
+    var t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+    if (Math.abs(dx) > Math.abs(dy)) turn(dx > 0 ? 1 : -1, 0); else turn(0, dy > 0 ? 1 : -1);
+  }, { passive: true });
+  document.getElementById("go").addEventListener("click", start);
+  snake = [{ x: 10, y: 10 }]; dir = { x: 1, y: 0 }; food = { x: 14, y: 10 }; draw();
+  over.classList.add("show");
+})();
+</script>
+</body>
+</html>
+"""
+SNAKE_URL = (KEEPALIVE_URL.rstrip("/") + "/snake") if (KEEPALIVE_URL or "").startswith("https://") else None
+_no_game = set()   # статусы, под которыми кнопку игры уже убрали (итог загрузки, ошибка)
+
+
+def game_markup(chat):
+    """Кнопка мини-игры под статусом загрузки. Кнопки Mini App работают только в личных чатах."""
+    if not SNAKE_URL or getattr(chat, "type", None) != "private":
+        return None
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton(t("btn_snake"), web_app=WebAppInfo(SNAKE_URL)))
+    return markup
 
 
 def run_web_server():
@@ -786,9 +914,22 @@ def get_tiktok_data(url):
 # --- Отправка статусов ---
 def set_status(status, text):
     try:
-        bot.edit_message_text(text, chat_id=status.chat.id, message_id=status.message_id)
+        key = (status.chat.id, status.message_id)
+        markup = None if key in _no_game else game_markup(status.chat)
+        bot.edit_message_text(text, chat_id=status.chat.id, message_id=status.message_id, reply_markup=markup)
     except Exception as e:
         log.debug("Не удалось обновить статус: %s", e)
+
+
+def finish_status(status, text):
+    """Итоговый статус (ошибка, перезапуск): кнопку игры убираем."""
+    try:
+        _no_game.add((status.chat.id, status.message_id))
+    except Exception:
+        pass
+    set_status(status, text)
+    if len(_no_game) > 2000:
+        _no_game.clear()
 
 
 def delete_status(status):
@@ -1397,9 +1538,10 @@ def enqueue_trim(message, wait, section, lang):
         bot.reply_to(message, reason)
         return
     stat_inc("requests", url)
+    stat_user(user_id)
     try:
         text = t("st_queued", n=ahead - HEAVY_SLOTS + 1) if ahead >= HEAVY_SLOTS else t("st_starting")
-        status = bot.send_message(chat_id, text)
+        status = bot.send_message(chat_id, text, reply_markup=game_markup(message.chat))
     except Exception:
         with _queue_lock:
             _user_jobs[user_id] -= 1
@@ -1555,7 +1697,7 @@ def process_download(call):
                 text = t("st_queued", n=ahead - HEAVY_SLOTS + 1)
             else:
                 text = t("st_starting")
-            status = bot.send_message(chat_id, text)
+            status = bot.send_message(chat_id, text, reply_markup=game_markup(call.message.chat))
         except Exception:
             with _queue_lock:
                 _user_jobs[user_id] -= 1
@@ -1604,13 +1746,13 @@ def run_job(job):
         delete_status(status)
     except UserError as e:
         stat_inc("errors")
-        set_status(status, e.text())
+        finish_status(status, e.text())
         if e.notify:
             notify_admin(f"⚠️ {MESSAGES['ru'][e.key].format(**e.params)}\n{url}")
     except Exception:
         stat_inc("errors")
         log.exception("Ошибка при обработке %s", url)
-        set_status(status, t("st_failed"))
+        finish_status(status, t("st_failed"))
         notify_admin(f"⚠️ Неожиданная ошибка\n{url}\n{traceback.format_exc()[-1500:]}")
     finally:
         if sem_1080:
@@ -1697,7 +1839,7 @@ def graceful_shutdown():
     with _queue_lock:
         unfinished = list(_active_jobs.values())
     for job in unfinished:
-        set_status(job["status"], t("st_shutdown_job", job.get("lang", "ru")))
+        finish_status(job["status"], t("st_shutdown_job", job.get("lang", "ru")))
     _shutdown_done.set()
 
 
