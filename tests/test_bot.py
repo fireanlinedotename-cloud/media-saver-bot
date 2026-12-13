@@ -36,6 +36,7 @@ def clean_state():
     main._banned.clear()
     main._trim_wait.clear()
     main._stats_users.clear()
+    main._no_game.clear()
     while not main.job_queue.empty():
         main.job_queue.get_nowait()
     yield
@@ -490,3 +491,46 @@ def test_stats_lists_active_users(monkeypatch):
     main.send_stats(types.SimpleNamespace(text="/stats", from_user=types.SimpleNamespace(id=1000),
                                           chat=types.SimpleNamespace(type="private", id=1000)))
     assert any("111 (2)" in str(x) for x in out)
+
+
+# ---------- мини-игра ----------
+
+def test_snake_page_is_served():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), main.SimpleHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        resp = urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/snake", timeout=5)
+        assert resp.headers["Content-Type"].startswith("text/html")
+        body = resp.read().decode()
+        assert "<canvas" in body and "Змейка" in body
+    finally:
+        server.shutdown()
+
+
+def test_game_button_only_in_private_chats_with_https(monkeypatch):
+    private, group = types.SimpleNamespace(type="private"), types.SimpleNamespace(type="group")
+    monkeypatch.setattr(main, "SNAKE_URL", None)
+    assert main.game_markup(private) is None
+    monkeypatch.setattr(main, "SNAKE_URL", "https://bot.example.com/snake")
+    assert main.game_markup(group) is None
+    btn = main.game_markup(private).keyboard[0][0]
+    assert btn.web_app.url == "https://bot.example.com/snake" and "Змейка" in btn.text
+
+
+def test_status_keeps_game_button_until_final(monkeypatch):
+    monkeypatch.setattr(main, "SNAKE_URL", "https://bot.example.com/snake")
+    edits = []
+    monkeypatch.setattr(main.bot, "edit_message_text", lambda text, **k: edits.append((text, k.get("reply_markup"))))
+    status = types.SimpleNamespace(chat=types.SimpleNamespace(id=1, type="private"), message_id=5)
+    main.set_status(status, "⏳ Скачиваю… 10%")
+    main.finish_status(status, "❌ ошибка")
+    assert edits[0][1] is not None and edits[1][1] is None
+
+
+def test_trim_request_counts_as_activity(monkeypatch):
+    _capture(monkeypatch)
+    main._trim_wait[(1, 5)] = {"url": "https://example.com/v", "portrait": False, "duration": 600, "ts": time.monotonic()}
+    main.handle_message(types.SimpleNamespace(text="0:10-0:20", chat=types.SimpleNamespace(type="private", id=1),
+                                              from_user=types.SimpleNamespace(id=5, language_code="ru")))
+    main.job_queue.get_nowait()   # чтобы рабочие потоки других тестов не взяли задачу
+    assert main._stats_users[5] == 1
