@@ -856,7 +856,7 @@ def download_file(url, dest, limit):
 def fetch_bytes(url, limit):
     try:
         with requests.get(url, stream=True, timeout=HTTP_TIMEOUT,
-                          headers={"User-Agent": USER_AGENT}) as resp:
+                          headers={"User-Agent": USER_AGENT, "Referer": "https://www.tiktok.com/"}) as resp:
             resp.raise_for_status()
             data = b""
             for chunk in resp.iter_content(chunk_size=64 * 1024):
@@ -916,7 +916,50 @@ def get_tiktok_data(url):
                 "audio": _abs_tikwm(audio),
             }
         log.warning("tikwm вернул: %s", str(payload)[:300])
-    return None
+    # tikwm часто отвечает 403 серверам хостингов: фото-карусели пробуем достать прямо со страницы TikTok
+    return get_tiktok_photos(candidates[0])
+
+
+def parse_tiktok_page(page):
+    """Достаёт фото-карусель из HTML страницы TikTok. Возвращает словарь как у tikwm или None,
+    если на странице нет фото (обычное видео оставляем yt-dlp)."""
+    m = re.search(r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', page or "", re.S)
+    if not m:
+        return None
+    try:
+        scope = json.loads(m.group(1))["__DEFAULT_SCOPE__"]
+        item = scope["webapp.video-detail"]["itemInfo"]["itemStruct"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    images = []
+    for img in ((item.get("imagePost") or {}).get("images") or []):
+        urls = [u for u in ((img.get("imageURL") or {}).get("urlList") or []) if u]
+        if urls:
+            # jpeg-вариант надёжнее для Telegram, чем webp/heic
+            images.append(next((u for u in urls if ".jpeg" in u or ".jpg" in u), urls[0]))
+    if not images:
+        return None
+    return {
+        "type": "images",
+        "images": images,
+        "video": None,
+        "audio": (item.get("music") or {}).get("playUrl") or None,
+    }
+
+
+def get_tiktok_photos(url):
+    try:
+        resp = requests.get(
+            url, timeout=HTTP_TIMEOUT, allow_redirects=True,
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        )
+    except requests.RequestException as e:
+        log.warning("TikTok: страница не открылась: %s", e)
+        return None
+    data = parse_tiktok_page(resp.text)
+    if not data:
+        log.info("TikTok: на странице (HTTP %s) нет фото-карусели", resp.status_code)
+    return data
 
 
 # --- Отправка статусов ---
