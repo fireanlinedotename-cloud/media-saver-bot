@@ -22,6 +22,10 @@ from urllib.parse import urlparse
 
 import requests
 import telebot
+import snake_api
+import storage
+from messages import MESSAGES
+from snake_page import SNAKE_HTML
 from telebot.apihelper import ApiTelegramException
 from telebot.types import (
     BotCommand,
@@ -44,6 +48,7 @@ if not BOT_TOKEN:
     raise SystemExit("Переменная окружения BOT_TOKEN не задана")
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=6)
+store = storage.Store(os.getenv("DATABASE_URL") or None)   # постоянная база (Neon); без неё всё в памяти
 
 LINKNI_URL = "https://telegram.me/linknibot/app?startapp=x_2z50t"
 
@@ -128,194 +133,9 @@ class UserError(Exception):
         return self.key.startswith("fail_")
 
 
-# --- Языки: русский (по умолчанию) и английский ---
+# --- Языки: русский (по умолчанию) и английский; сами тексты лежат в messages.py ---
 RU_LANGS = ("ru", "uk", "be", "kk")
 _ctx = threading.local()   # язык текущего потока (обработчик или задача); у каждого человека свой
-
-MESSAGES = {
-    "ru": {
-        "err_timeout": "⏱ Обработка заняла слишком много времени. Попробуй другую ссылку.",
-        "err_no_program": "❌ На сервере не хватает нужной программы. Напиши автору бота.",
-        "err_cant_compress": "❌ Файл больше 50 МБ, и сжать его не получилось.",
-        "err_compress_long": "❌ Видео длинное и не помещается в 50 МБ (лимит Telegram для ботов). "
-                             "Сжимать его на этом сервере слишком долго. Попробуй ролик покороче.",
-        "err_too_long_50": "❌ Видео слишком длинное: в 50 МБ (лимит Telegram для ботов) оно не помещается в нормальном качестве.",
-        "fail_compress": "❌ Не удалось сжать видео.",
-        "err_still_big": "❌ Даже после сжатия видео больше 50 МБ.",
-        "err_file_big": "❌ Файл слишком большой.",
-        "fail_file": "❌ Не удалось скачать файл.",
-        "fail_audio_extract": "❌ Не удалось извлечь аудио.",
-        "fail_photos": "❌ Не удалось загрузить фото.",
-        "fail_video_get": "❌ Не удалось получить видео.",
-        "err_video_huge": "❌ Видео слишком большое: даже в {h}p оно весит больше {mb} МБ. Попробуй ролик покороче.",
-        "fail_duration": "❌ Не удалось определить длину видео.",
-        "fail_split": "❌ Не удалось разрезать видео на части.",
-        "fail_split_size": "❌ Не удалось разрезать видео на части нужного размера.",
-        "err_link_unavailable": "❌ Эта ссылка недоступна для скачивания.",
-        "err_audio_big": "❌ Аудио больше 50 МБ: Telegram не позволяет ботам отправлять такие файлы.",
-        "err_too_long_video": "❌ Видео длиннее {minutes} минут, такое бот не скачивает.",
-        "err_youtube": "❌ YouTube не отдаёт видео серверу бота. Попробуй другую ссылку или позже.",
-        "err_unsupported": "❌ Эта ссылка не поддерживается.",
-        "err_private": "❌ Видео закрытое или требует входа в аккаунт.",
-        "err_unavailable": "❌ Видео недоступно.",
-        "err_dl_big": "❌ Файл слишком большой для скачивания.",
-        "fail_dl": "❌ Не удалось скачать. Проверь ссылку и попробуй ещё раз.",
-        "st_loading": "📥 Загружаю...",
-        "st_sending_audio": "📤 Отправляю аудио...",
-        "st_sending_photo": "📤 Отправляю фото...",
-        "st_compressing": "⚙️ Файл больше 50 МБ. Сжимаю видео...",
-        "st_sending_video": "📤 Отправляю видео...",
-        "st_splitting": "✂️ Файл больше 50 МБ. Режу на части...",
-        "st_sending_part": "📤 Отправляю часть {i} из {total}...",
-        "st_downloading": "⏳ Скачиваю...",
-        "st_progress": "⏳ Скачиваю… {pct}%",
-        "st_starting": "⏳ Начинаю обработку...",
-        "st_queued": "🕒 Ты в очереди, впереди {n}. Начну, как только освобожусь.",
-        "st_wait_1080": "🕒 Сейчас уже скачивается другое 1080p, жду своей очереди...",
-        "st_failed": "❌ Что-то пошло не так при отправке. Попробуй ещё раз позже.",
-        "st_shutdown_job": "♻️ Бот обновляется, загрузка не успела закончиться. Отправь ссылку ещё раз через минуту.",
-        "welcome": (
-            "👋 <b>Привет! Я твой универсальный загрузчик.</b>\n\n"
-            "Отправь мне ссылку на видео (TikTok, VK, YouTube и другие сайты), "
-            "и я скачаю его, сконвертирую в MP3 или соберу карусель фото!\n\n"
-            "🎬 Для большинства сайтов я покажу, какие качества есть у ролика, и ты выберешь нужное "
-            "(есть и 1080p, но он тяжёлый).\n"
-            "✂️ Если файл больше 50 МБ (лимит Telegram), пришлю его несколькими частями в том же качестве.\n"
-            "⚡ Если ты уже качал эту ссылку, повторно пришлю мгновенно.\n"
-            "📎 Можно прислать сразу несколько ссылок в одном сообщении (до {max_links}).\n\n"
-            "💡 <i>Совет:</i> меня можно вызывать прямо в любом чате: <code>@имя_бота ссылка</code>"
-        ),
-        "need_link": "Пожалуйста, отправь корректную ссылку на видео.",
-        "restarting": "♻️ Бот перезапускается. Отправь ссылку ещё раз через минуту.",
-        "too_fast": "⏳ Не так быстро, подожди пару секунд и отправь ссылку ещё раз.",
-        "looking": "🔎 Смотрю, какие качества доступны...",
-        "too_many_links": "ℹ️ Беру первые {n} ссылки из сообщения, остальные отправь отдельно.",
-        "al_restarting": "Бот перезапускается. Попробуй ещё раз через минуту.",
-        "al_expired": "Ссылка устарела. Отправь её ещё раз.",
-        "al_busy": "Уже обрабатываю, подожди немного.",
-        "al_user_limit": "У тебя уже {n} загрузки в работе. Дождись их завершения.",
-        "al_queue_full": "Сейчас очень много запросов. Попробуй через несколько минут.",
-        "id_text": "Твой Telegram ID: <code>{id}</code>",
-        "donate_button": "🎁 Поддержать автора",
-        "donate_text": "🤝 <b>Поддержка проекта</b>\n\n"
-                       "Если тебе нравится сервис, ты можешь поддержать разработчика по кнопке ниже!",
-        "inline_title": "🎬 Скачать Видео / Медиа",
-        "inline_desc": "Отправить ссылку на обработку: {url}",
-        "menu_pick_quality": "🎯 <b>Выбери качество:</b>",
-        "menu_split_note": "✂️ Файл больше 50 МБ пришлю несколькими частями.",
-        "menu_warn_1080": "⚠️ <b>1080p</b> очень тяжёлый: бот работает на слабом сервере, "
-                          "поэтому такое видео может скачиваться долго, а иногда не получится. "
-                          "Надёжнее 720p.",
-        "menu_pick_format": "🎯 <b>Выбери формат для скачивания:</b>",
-        "btn_video": "🎬 Видео / Фото",
-        "btn_mp3": "🎵 MP3 (Аудио)",
-        "size_mb": "~{n} МБ",
-        "size_gb": "~{n:.1f} ГБ",
-        "btn_snake": "🐍 Змейка, пока жду",
-        "btn_trim": "✂️ Фрагмент",
-        "trim_ask": "✂️ Напиши, какой кусок нужен, в формате <code>0:30-1:15</code> (начало-конец). "
-                    "Максимум {max} мин. Чтобы отменить, отправь другую ссылку.",
-        "trim_bad": "Не понял. Напиши так: <code>0:30-1:15</code> (минуты:секунды, начало-конец).",
-        "trim_order": "Конец должен быть позже начала. Например: <code>0:30-1:15</code>.",
-        "trim_long": "Фрагмент слишком длинный: максимум {max} мин.",
-        "trim_beyond": "Фрагмент начинается за пределами ролика, а он длится {duration}.",
-        "al_banned": "🚫 Доступ ограничен.",
-        "cmd_start": "🚀 Перезапустить бота",
-        "cmd_help": "❓ Как пользоваться",
-        "cmd_donate": "☕ Поддержать проект",
-    },
-    "en": {
-        "err_timeout": "⏱ Processing took too long. Try another link.",
-        "err_no_program": "❌ The server is missing a required program. Please contact the bot's author.",
-        "err_cant_compress": "❌ The file is over 50 MB and could not be compressed.",
-        "err_compress_long": "❌ The video is long and doesn't fit into 50 MB (Telegram's limit for bots). "
-                             "Compressing it on this server would take too long. Try a shorter video.",
-        "err_too_long_50": "❌ The video is too long: it can't fit into 50 MB (Telegram's limit for bots) in decent quality.",
-        "fail_compress": "❌ Couldn't compress the video.",
-        "err_still_big": "❌ The video is still over 50 MB even after compression.",
-        "err_file_big": "❌ The file is too large.",
-        "fail_file": "❌ Couldn't download the file.",
-        "fail_audio_extract": "❌ Couldn't extract the audio.",
-        "fail_photos": "❌ Couldn't load the photos.",
-        "fail_video_get": "❌ Couldn't get the video.",
-        "err_video_huge": "❌ The video is too large: even at {h}p it weighs more than {mb} MB. Try a shorter video.",
-        "fail_duration": "❌ Couldn't determine the video length.",
-        "fail_split": "❌ Couldn't split the video into parts.",
-        "fail_split_size": "❌ Couldn't split the video into parts of the right size.",
-        "err_link_unavailable": "❌ This link can't be downloaded.",
-        "err_audio_big": "❌ The audio is over 50 MB: Telegram doesn't let bots send files that large.",
-        "err_too_long_video": "❌ The video is longer than {minutes} minutes, the bot doesn't download those.",
-        "err_youtube": "❌ YouTube isn't serving this video to the bot's server. Try another link or try later.",
-        "err_unsupported": "❌ This link isn't supported.",
-        "err_private": "❌ The video is private or requires signing in.",
-        "err_unavailable": "❌ The video is unavailable.",
-        "err_dl_big": "❌ The file is too large to download.",
-        "fail_dl": "❌ Couldn't download. Check the link and try again.",
-        "st_loading": "📥 Loading...",
-        "st_sending_audio": "📤 Sending audio...",
-        "st_sending_photo": "📤 Sending photos...",
-        "st_compressing": "⚙️ The file is over 50 MB. Compressing the video...",
-        "st_sending_video": "📤 Sending video...",
-        "st_splitting": "✂️ The file is over 50 MB. Splitting into parts...",
-        "st_sending_part": "📤 Sending part {i} of {total}...",
-        "st_downloading": "⏳ Downloading...",
-        "st_progress": "⏳ Downloading… {pct}%",
-        "st_starting": "⏳ Starting...",
-        "st_queued": "🕒 You're in the queue, {n} ahead of you. I'll start as soon as I'm free.",
-        "st_wait_1080": "🕒 Another 1080p video is downloading right now, waiting for my turn...",
-        "st_failed": "❌ Something went wrong while sending. Please try again later.",
-        "st_shutdown_job": "♻️ The bot is updating and your download didn't finish. Send the link again in a minute.",
-        "welcome": (
-            "👋 <b>Hi! I'm your all-in-one downloader.</b>\n\n"
-            "Send me a link to a video (TikTok, VK, YouTube and other sites) "
-            "and I'll download it, convert it to MP3 or collect a photo carousel!\n\n"
-            "🎬 For most sites I'll show which qualities the video really has, and you pick one "
-            "(1080p is available too, but it's heavy).\n"
-            "✂️ If a file is over 50 MB (Telegram's limit), I'll send it in several parts in the same quality.\n"
-            "⚡ If you've already downloaded a link, I'll resend it instantly.\n"
-            "📎 You can send several links in one message (up to {max_links}).\n\n"
-            "💡 <i>Tip:</i> you can call me in any chat: <code>@bot_name link</code>"
-        ),
-        "need_link": "Please send a valid link to a video.",
-        "restarting": "♻️ The bot is restarting. Send the link again in a minute.",
-        "too_fast": "⏳ Not so fast, wait a couple of seconds and send the link again.",
-        "looking": "🔎 Checking which qualities are available...",
-        "too_many_links": "ℹ️ I'm taking the first {n} links from the message, send the rest separately.",
-        "al_restarting": "The bot is restarting. Try again in a minute.",
-        "al_expired": "This link has expired. Send it again.",
-        "al_busy": "Already working on it, please wait.",
-        "al_user_limit": "You already have {n} downloads in progress. Wait for them to finish.",
-        "al_queue_full": "There are a lot of requests right now. Try again in a few minutes.",
-        "id_text": "Your Telegram ID: <code>{id}</code>",
-        "donate_button": "🎁 Support the author",
-        "donate_text": "🤝 <b>Support the project</b>\n\n"
-                       "If you like the service, you can support the developer with the button below!",
-        "inline_title": "🎬 Download Video / Media",
-        "inline_desc": "Send the link for processing: {url}",
-        "menu_pick_quality": "🎯 <b>Choose quality:</b>",
-        "menu_split_note": "✂️ Files over 50 MB will be sent in several parts.",
-        "menu_warn_1080": "⚠️ <b>1080p</b> is very heavy: the bot runs on a weak server, "
-                          "so such a video can take long to download and sometimes fails. "
-                          "720p is more reliable.",
-        "menu_pick_format": "🎯 <b>Choose a download format:</b>",
-        "btn_video": "🎬 Video / Photos",
-        "btn_mp3": "🎵 MP3 (Audio)",
-        "size_mb": "~{n} MB",
-        "size_gb": "~{n:.1f} GB",
-        "btn_snake": "🐍 Play Snake while you wait",
-        "btn_trim": "✂️ Clip",
-        "trim_ask": "✂️ Send the part you need as <code>0:30-1:15</code> (start-end). "
-                    "Up to {max} min. To cancel, send another link.",
-        "trim_bad": "I didn't get that. Write it like <code>0:30-1:15</code> (minutes:seconds, start-end).",
-        "trim_order": "The end must be later than the start. For example: <code>0:30-1:15</code>.",
-        "trim_long": "The clip is too long: {max} min at most.",
-        "trim_beyond": "The clip starts after the end of the video, which is {duration} long.",
-        "al_banned": "🚫 Access restricted.",
-        "cmd_start": "🚀 Restart the bot",
-        "cmd_help": "❓ How to use",
-        "cmd_donate": "☕ Support the project",
-    },
-}
 
 
 def lang_of(user):
@@ -368,6 +188,8 @@ _CACHE_MAX = 500
 def cache_mode(kind, height, section=None):
     if kind == "dl_audio":
         return "audio"
+    if kind == "dl_m4a":
+        return "m4a"
     return f"v{height}_{section[0]}-{section[1]}" if section else f"v{height}"
 
 
@@ -376,7 +198,12 @@ def cache_get(url, mode):
         items = _cache.get((url, mode))
         if items:
             _cache.move_to_end((url, mode))
-        return items
+            return items
+    items = store.cache_load(url, mode) if store.enabled else None   # после перезапуска берём из базы
+    if items:
+        with _cache_lock:
+            _cache[(url, mode)] = items
+    return items
 
 
 def cache_put(url, mode, items):
@@ -384,11 +211,13 @@ def cache_put(url, mode, items):
         _cache[(url, mode)] = items
         while len(_cache) > _CACHE_MAX:
             _cache.popitem(last=False)
+    store.bg(store.cache_save, url, mode, items, time.time())
 
 
 def cache_drop(url, mode):
     with _cache_lock:
         _cache.pop((url, mode), None)
+    store.bg(store.cache_delete, url, mode)
 
 
 # --- Простая статистика (живёт до перезапуска сервиса) ---
@@ -410,6 +239,7 @@ def stat_inc(name, url=None):
 
 
 def stat_user(user_id):
+    store.bg(store.stat_add, user_id)
     with _stats_lock:
         _stats_users[user_id] += 1
         if len(_stats_users) > 2000:   # не даём словарю расти бесконечно
@@ -443,7 +273,32 @@ class SimpleHandler(BaseHTTPRequestHandler):
         if with_body:
             self.wfile.write(b"Bot is running!")
 
+    def _json(self, status, data):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/snake/score":
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > snake_api.MAX_BODY:
+            self._json(413, {"error": "bad size"})
+            return
+        status, data = snake_api.submit_score(store, BOT_TOKEN, self.rfile.read(length))
+        self._json(status, data)
+
     def do_GET(self):
+        if self.path.split("?")[0] == "/snake/top":
+            self._json(200, {"top": snake_api.top_list(store)})
+            return
         if self.path.split("?")[0] == "/snake":
             body = SNAKE_HTML.encode()
             self.send_response(200)
@@ -470,119 +325,6 @@ class SimpleHandler(BaseHTTPRequestHandler):
         pass
 
 
-SNAKE_HTML = r"""<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Змейка</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-  :root { --bg:#10151c; --panel:#223044; --fg:#e8eef5; --muted:#8a97a6; --accent:#4cd964; --food:#ff5a5f; }
-  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif;
-    overflow:hidden; touch-action:none; user-select:none; }
-  body { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:16px; }
-  .bar { width:min(92vw,420px); display:flex; justify-content:space-between; font-size:18px; }
-  .bar span b { color:var(--accent); }
-  .wrap { position:relative; width:min(92vw,420px); aspect-ratio:1/1; }
-  canvas { width:100%; height:100%; background:var(--panel); border-radius:12px; display:block; }
-  .over { position:absolute; inset:0; display:none; flex-direction:column; align-items:center; justify-content:center;
-    gap:10px; background:rgba(16,21,28,.82); border-radius:12px; text-align:center; }
-  .over.show { display:flex; }
-  .over h2 { margin:0; font-size:24px; }
-  button { background:var(--accent); color:#0b1a0e; border:0; border-radius:10px; padding:10px 22px; font-size:17px; font-weight:600; }
-  .hint { color:var(--muted); font-size:14px; text-align:center; }
-</style>
-</head>
-<body>
-<div class="bar"><span>Счёт: <b id="score">0</b></span><span>Рекорд: <b id="best">0</b></span></div>
-<div class="wrap">
-  <canvas id="c" width="420" height="420"></canvas>
-  <div class="over" id="over"><h2 id="title">Змейка</h2><div id="msg" class="hint">Свайпай или жми стрелки</div>
-    <button id="go">Играть</button></div>
-</div>
-<div class="hint">Пока видео скачивается, можно зарубиться 🐍</div>
-<script>
-(function () {
-  try { var tg = window.Telegram && window.Telegram.WebApp; if (tg) { tg.ready(); tg.expand(); } } catch (e) {}
-  var N = 21, S = 20, cv = document.getElementById("c"), ctx = cv.getContext("2d");
-  var elScore = document.getElementById("score"), elBest = document.getElementById("best");
-  var over = document.getElementById("over"), title = document.getElementById("title"), msg = document.getElementById("msg");
-  var best = 0;
-  try { best = parseInt(localStorage.getItem("snake_best") || "0", 10) || 0; } catch (e) {}
-  elBest.textContent = best;
-  var snake, dir, next, queue = [], food, score, timer, running = false;
-
-  function place() {
-    for (;;) {
-      var p = { x: Math.floor(Math.random() * N), y: Math.floor(Math.random() * N) };
-      if (!snake.some(function (s) { return s.x === p.x && s.y === p.y; })) return p;
-    }
-  }
-  function start() {
-    var m = Math.floor(N / 2);
-    snake = [{ x: m, y: m }, { x: m - 1, y: m }, { x: m - 2, y: m }];
-    dir = { x: 1, y: 0 }; next = dir; queue = []; score = 0; elScore.textContent = 0;
-    food = place(); running = true; over.classList.remove("show");
-    clearInterval(timer); timer = setInterval(tick, 120); draw();
-  }
-  function finish() {
-    running = false; clearInterval(timer);
-    if (score > best) { best = score; elBest.textContent = best; try { localStorage.setItem("snake_best", String(best)); } catch (e) {} }
-    title.textContent = "Конец игры"; msg.textContent = "Счёт: " + score; document.getElementById("go").textContent = "Ещё раз";
-    over.classList.add("show");
-  }
-  function tick() {
-    if (queue.length) next = queue.shift();
-    dir = next;
-    var h = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
-    if (h.x < 0 || h.y < 0 || h.x >= N || h.y >= N) return finish();
-    var ate = h.x === food.x && h.y === food.y;
-    if (snake.some(function (s, i) { return s.x === h.x && s.y === h.y && (ate || i < snake.length - 1); })) return finish();
-    snake.unshift(h);
-    if (ate) { score++; elScore.textContent = score; food = place(); } else { snake.pop(); }
-    draw();
-  }
-  function draw() {
-    ctx.fillStyle = "#223044"; ctx.fillRect(0, 0, cv.width, cv.height);
-    ctx.fillStyle = "#ff5a5f"; ctx.beginPath();
-    ctx.arc(food.x * S + S / 2, food.y * S + S / 2, S / 2 - 3, 0, 7); ctx.fill();
-    snake.forEach(function (s, i) {
-      ctx.fillStyle = i === 0 ? "#7dff8f" : "#4cd964";
-      ctx.fillRect(s.x * S + 1, s.y * S + 1, S - 2, S - 2);
-    });
-  }
-  function turn(x, y) {
-    var last = queue.length ? queue[queue.length - 1] : next;
-    if ((x === last.x && y === last.y) || (x === -last.x && y === -last.y)) return;
-    if (queue.length < 2) queue.push({ x: x, y: y });
-  }
-  document.addEventListener("keydown", function (e) {
-    var k = e.key;
-    if (k === "ArrowUp" || k === "w") turn(0, -1); else if (k === "ArrowDown" || k === "s") turn(0, 1);
-    else if (k === "ArrowLeft" || k === "a") turn(-1, 0); else if (k === "ArrowRight" || k === "d") turn(1, 0);
-    else return;
-    e.preventDefault();
-  });
-  // Управление одним пальцем: не отрывая его, можно водить в любую сторону.
-  // Каждый раз, когда палец прошёл ~16 px от опорной точки, берём направление и переносим опору.
-  var sx = 0, sy = 0, STEP = 16;
-  document.addEventListener("touchstart", function (e) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
-  document.addEventListener("touchmove", function (e) {
-    var t = e.touches[0], dx = t.clientX - sx, dy = t.clientY - sy;
-    if (Math.max(Math.abs(dx), Math.abs(dy)) < STEP) return;
-    if (Math.abs(dx) > Math.abs(dy)) turn(dx > 0 ? 1 : -1, 0); else turn(0, dy > 0 ? 1 : -1);
-    sx = t.clientX; sy = t.clientY;
-  }, { passive: true });
-  document.getElementById("go").addEventListener("click", start);
-  snake = [{ x: 10, y: 10 }]; dir = { x: 1, y: 0 }; food = { x: 14, y: 10 }; draw();
-  over.classList.add("show");
-})();
-</script>
-</body>
-</html>
-"""
 SNAKE_URL = (KEEPALIVE_URL.rstrip("/") + "/snake") if (KEEPALIVE_URL or "").startswith("https://") else None
 _no_game = set()   # статусы, под которыми кнопку игры уже убрали (итог загрузки, ошибка)
 
@@ -1052,7 +794,7 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
 
     set_status(status, t("st_loading"))
 
-    if kind == "dl_audio":
+    if kind in ("dl_audio", "dl_m4a"):
         if not data["audio"]:
             raise UserError("fail_audio_extract")
         path = download_file(data["audio"], os.path.join(workdir, "audio.mp3"), MAX_UPLOAD_BYTES)
@@ -1211,14 +953,15 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
     on_progress = make_progress(status)
     mode = cache_mode(kind, height or TARGET_HEIGHT, section)
 
-    if kind == "dl_audio":
+    if kind in ("dl_audio", "dl_m4a"):
+        fmt, quality = ("m4a", "0") if kind == "dl_m4a" else ("mp3", "5")
         cmd = ytdlp_base_cmd(workdir) + PROGRESS_FLAGS + [
-            "-x", "--audio-format", "mp3", "--audio-quality", "5",
+            "-x", "--audio-format", fmt, "--audio-quality", quality,
             "--max-filesize", "200M",
             "--", url,
         ]
         proc = run_ytdlp(cmd, deadline, on_progress)
-        path = pick_output(workdir, (".mp3",))
+        path = pick_output(workdir, ("." + fmt,))
         if not path:
             text = _output_text(proc)
             log.error("yt-dlp код %s для %s: %s", proc.returncode, url, text[-1500:])
@@ -1276,11 +1019,14 @@ def send_stats(message):
         s = dict(_stats)
         top = _stats_hosts.most_common(5)
         users = _stats_users.most_common(5)
+    if store.enabled:
+        users = store.stat_top(5) or users   # из базы: считает все запуски, а не только с последнего
     with _cache_lock:
         cached = len(_cache)
     up = int(time.time() - STARTED_AT)
     lines = [
-        f"📊 Статистика (с последнего запуска, {up // 3600} ч {up % 3600 // 60} мин назад)",
+        f"📊 Статистика (с последнего запуска, {up // 3600} ч {up % 3600 // 60} мин назад)"
+        + (" · база подключена" if store.enabled else " · базы нет, всё сбрасывается при перезапуске"),
         f"Запросов на скачивание: {s.get('requests', 0)}",
         f"Успешно: {s.get('ok', 0)}",
         f"Из кэша: {s.get('cache_hits', 0)}",
@@ -1484,7 +1230,8 @@ def build_menu(info):
                 label += " ⚠️"
             buttons.append(InlineKeyboardButton(label, callback_data=f"dl_q{height}"))
         markup.add(*buttons)
-        markup.add(InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"))
+        markup.add(InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"),
+                   InlineKeyboardButton(t("btn_m4a"), callback_data="dl_m4a"))
         markup.add(InlineKeyboardButton(t("btn_trim"), callback_data="dl_trim"))
         lines.append("")
         lines.append(t("menu_split_note"))
@@ -1666,7 +1413,7 @@ def show_menu(sent, url, lang=None):
 
 def _is_download_callback(call):
     data = call.data or ""
-    return data in ("dl_video", "dl_audio") or re.fullmatch(r"dl_q\d{3,4}", data) is not None
+    return data in ("dl_video", "dl_audio", "dl_m4a") or re.fullmatch(r"dl_q\d{3,4}", data) is not None
 
 
 @bot.callback_query_handler(func=_is_download_callback)
@@ -1691,6 +1438,8 @@ def process_download(call):
 
     if call.data == "dl_audio":
         kind, height = "dl_audio", None
+    elif call.data == "dl_m4a":
+        kind, height = "dl_m4a", None
     elif call.data == "dl_video":
         kind, height = "dl_video", TARGET_HEIGHT
     else:
@@ -1914,6 +1663,7 @@ if __name__ == "__main__":
     shutil.rmtree(DOWNLOAD_ROOT, ignore_errors=True)
     os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
 
+    store.init(time.time())
     threading.Thread(target=run_web_server, daemon=True).start()
     if os.getenv("YTDLP_AUTO_UPDATE", "1") == "1":
         threading.Thread(target=ytdlp_updater, daemon=True).start()
