@@ -135,7 +135,7 @@ def test_m4a_button_mode_and_command(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "run_ytdlp", fake_run)
     monkeypatch.setattr(main, "is_public_url", lambda u: True)
     monkeypatch.setattr(main, "set_status", lambda *a: None)
-    monkeypatch.setattr(main, "send_audio_file", lambda chat, path: sent.append(path) or "FID")
+    monkeypatch.setattr(main, "send_audio_file", lambda chat, path, **k: sent.append(path) or "FID")
     main.deliver_generic(1, None, "https://example.com/a", "dl_m4a", str(tmp_path))
     cmd = seen["cmd"]
     assert cmd[cmd.index("--audio-format") + 1] == "m4a" and sent[0].endswith(".m4a")
