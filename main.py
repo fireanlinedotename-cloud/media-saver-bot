@@ -22,8 +22,10 @@ from urllib.parse import urlparse
 
 import requests
 import telebot
+import audiometa
 import snake_api
 import storage
+from alerts import FailureMonitor
 from messages import MESSAGES
 from snake_page import SNAKE_HTML
 from telebot.apihelper import ApiTelegramException
@@ -49,6 +51,11 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=6)
 store = storage.Store(os.getenv("DATABASE_URL") or None)   # постоянная база (Neon); без неё всё в памяти
+monitor = FailureMonitor(                                   # тревога владельцу, если бот массово ошибается
+    min_jobs=int(os.getenv("ALERT_MIN_JOBS", "6")),
+    ratio=float(os.getenv("ALERT_RATIO", "0.5")),
+    cooldown=int(os.getenv("ALERT_COOLDOWN", "10800")),
+)
 
 LINKNI_URL = "https://telegram.me/linknibot/app?startapp=x_2z50t"
 
@@ -650,13 +657,19 @@ def get_tiktok_data(url):
         if payload.get("code") == 0 and payload.get("data"):
             data = payload["data"]
             images = [_abs_tikwm(i) for i in (data.get("images") or [])]
-            audio = data.get("music") or (data.get("music_info") or {}).get("play")
-            return {
+            music_info = data.get("music_info") or {}
+            audio = data.get("music") or music_info.get("play")
+            result = {
                 "type": "images" if images else "video",
                 "images": images,
                 "video": _abs_tikwm(data.get("hdplay") or data.get("play")),
                 "audio": _abs_tikwm(audio),
             }
+            if music_info.get("title"):
+                result["audio_title"] = music_info["title"]
+            if music_info.get("author"):
+                result["audio_author"] = music_info["author"]
+            return result
         log.warning("tikwm вернул: %s", str(payload)[:300])
     # tikwm часто отвечает 403 серверам хостингов: фото-карусели пробуем достать прямо со страницы TikTok
     return get_tiktok_photos(candidates[0])
@@ -681,12 +694,18 @@ def parse_tiktok_page(page):
             images.append(next((u for u in urls if ".jpeg" in u or ".jpg" in u), urls[0]))
     if not images:
         return None
-    return {
+    music = item.get("music") or {}
+    result = {
         "type": "images",
         "images": images,
         "video": None,
-        "audio": (item.get("music") or {}).get("playUrl") or None,
+        "audio": music.get("playUrl") or None,
     }
+    if music.get("title"):
+        result["audio_title"] = music["title"]
+    if music.get("authorName"):
+        result["audio_author"] = music["authorName"]
+    return result
 
 
 def get_tiktok_photos(url):
@@ -759,12 +778,41 @@ def send_video_file(chat_id, path, caption=None):
     return getattr(getattr(msg, "video", None), "file_id", None)
 
 
-def send_audio_file(chat_id, path):
+def send_audio_file(chat_id, path, title=None, performer=None, duration=None, thumb_path=None):
+    """Отправляет аудио (с названием, исполнителем и обложкой, если они известны) и возвращает file_id."""
     def _send():
-        with open(path, "rb") as f:
-            return bot.send_audio(chat_id, f, timeout=300)
+        kwargs = {k: v for k, v in (("title", title), ("performer", performer), ("duration", duration)) if v}
+        thumb = open(thumb_path, "rb") if thumb_path else None
+        try:
+            if thumb:
+                kwargs["thumbnail"] = thumb
+            with open(path, "rb") as f:
+                return bot.send_audio(chat_id, f, timeout=300, **kwargs)
+        finally:
+            if thumb:
+                thumb.close()
     msg = with_flood_retry(_send)
     return getattr(getattr(msg, "audio", None), "file_id", None)
+
+
+def make_audio_thumb(workdir):
+    """Квадратная обложка 320x320 до 200 КБ для Telegram из картинки, которую скачал yt-dlp. None, если не вышло."""
+    cover = audiometa.find_cover(workdir)
+    if not cover:
+        return None
+    out = os.path.join(workdir, "thumb_tg.jpg")
+    for quality in ("5", "12", "25"):
+        try:
+            proc = run_cmd(
+                ["ffmpeg", "-y", "-i", cover, "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=320:320",
+                 "-frames:v", "1", "-q:v", quality, out], 30)
+        except UserError:
+            return None
+        if proc.returncode != 0 or not os.path.exists(out):
+            return None
+        if os.path.getsize(out) <= 200 * 1024:
+            return out
+    return None
 
 
 def resend_cached(chat_id, items):
@@ -799,7 +847,7 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
             raise UserError("fail_audio_extract")
         path = download_file(data["audio"], os.path.join(workdir, "audio.mp3"), MAX_UPLOAD_BYTES)
         set_status(status, t("st_sending_audio"))
-        send_audio_file(chat_id, path)
+        send_audio_file(chat_id, path, title=data.get("audio_title"), performer=data.get("audio_author"))
         return
 
     if data["type"] == "images":
@@ -957,6 +1005,7 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
         fmt, quality = ("m4a", "0") if kind == "dl_m4a" else ("mp3", "5")
         cmd = ytdlp_base_cmd(workdir) + PROGRESS_FLAGS + [
             "-x", "--audio-format", fmt, "--audio-quality", quality,
+            "--embed-metadata", "--write-info-json", "--write-thumbnail", "--convert-thumbnails", "jpg",
             "--max-filesize", "200M",
             "--", url,
         ]
@@ -969,7 +1018,9 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
             raise UserError("err_audio_big")
         set_status(status, t("st_sending_audio"))
-        file_id = send_audio_file(chat_id, path)
+        title, performer, duration = audiometa.read_meta(workdir)
+        file_id = send_audio_file(chat_id, path, title=title, performer=performer, duration=duration,
+                                  thumb_path=make_audio_thumb(workdir))
         if file_id:
             cache_put(url, mode, [("audio", file_id, None)])
         return
@@ -1521,6 +1572,19 @@ def process_download(call):
                 _in_progress.discard(key)
 
 
+def track_result(error_key, url):
+    """Запоминает исход загрузки; если сбоев стало много, пишет владельцу."""
+    try:
+        host = (urlparse(url).hostname or "?").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        alert = monitor.record(error_key, host)
+        if alert:
+            notify_admin(alert)
+    except Exception:
+        log.exception("Не удалось учесть результат загрузки")
+
+
 def run_job(job):
     chat_id, status, url = job["chat_id"], job["status"], job["url"]
     kind, height, dim = job["kind"], job["height"], job["dim"]
@@ -1543,15 +1607,18 @@ def run_job(job):
             deliver_generic(chat_id, status, url, kind, workdir, height, dim, job.get("section"))
 
         stat_inc("ok")
+        track_result(None, url)
         delete_status(status)
     except UserError as e:
         stat_inc("errors")
+        track_result(e.key, url)
         finish_status(status, e.text())
         if e.notify:
             notify_admin(f"⚠️ {MESSAGES['ru'][e.key].format(**e.params)}\n{url}")
     except Exception:
         stat_inc("errors")
         log.exception("Ошибка при обработке %s", url)
+        track_result("unexpected", url)
         finish_status(status, t("st_failed"))
         notify_admin(f"⚠️ Неожиданная ошибка\n{url}\n{traceback.format_exc()[-1500:]}")
     finally:
@@ -1681,4 +1748,4 @@ if __name__ == "__main__":
         long_polling_timeout=30,
     )
     if _shutdown.is_set():
-        _shutdown_done.wait(30)   # даём graceful_shutdown договорить, потом выходим
+        _shutdown_done.wait(30)   # даём graceful_shutdown договорить, потом выходить
