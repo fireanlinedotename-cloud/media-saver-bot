@@ -1,3 +1,4 @@
 pyTelegramBotAPI>=4.14
 yt-dlp[default]
 requests
+psycopg2-binary

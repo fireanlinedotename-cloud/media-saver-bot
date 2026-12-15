@@ -65,7 +65,7 @@ def test_probe_lists_only_real_qualities(monkeypatch):
     text, markup = main.build_menu(r)
     assert "1080p" in text and "⚠️" in text and "&lt;b&gt;" in text and "1:02:05" in text
     data = [b.callback_data for row in markup.keyboard for b in row]
-    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio", "dl_trim"]
+    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio", "dl_m4a", "dl_trim"]
 
 
 def test_probe_does_not_invent_1080(monkeypatch):
@@ -534,3 +534,8 @@ def test_trim_request_counts_as_activity(monkeypatch):
                                               from_user=types.SimpleNamespace(id=5, language_code="ru")))
     main.job_queue.get_nowait()   # чтобы рабочие потоки других тестов не взяли задачу
     assert main._stats_users[5] == 1
+
+
+def test_snake_steers_with_one_moving_finger():
+    # управление не должно требовать отрыва пальца: направление берётся на touchmove
+    assert "touchmove" in main.SNAKE_HTML and "queue" in main.SNAKE_HTML
