@@ -671,8 +671,18 @@ def get_tiktok_data(url):
                 result["audio_author"] = music_info["author"]
             return result
         log.warning("tikwm вернул: %s", str(payload)[:300])
-    # tikwm часто отвечает 403 серверам хостингов: фото-карусели пробуем достать прямо со страницы TikTok
-    return get_tiktok_photos(candidates[0])
+    # tikwm часто отвечает 403 серверам хостингов: фото-карусели пробуем достать прямо со страницы TikTok,
+    # а если TikTok отдал страницу без данных (защита от ботов) - через мобильный API
+    data = get_tiktok_photos(candidates[0])
+    if data:
+        return data
+    if "/photo/" in candidates[0]:
+        data = get_tiktok_mobile(candidates[0])
+        if data:
+            return data
+        # yt-dlp такие ссылки не умеет вообще: говорим честно, а не «ссылка не поддерживается»
+        raise UserError("err_tiktok_photo")
+    return None
 
 
 def tiktok_scope(page):
@@ -761,6 +771,73 @@ def get_tiktok_photos(url):
     if not data:
         log.info("TikTok: на странице нет фото-карусели (%s)", describe_tiktok_page(resp.text, resp))
     return data
+
+
+TIKTOK_APP_HOSTS = (
+    "api22-normal-c-useast2a.tiktokv.com",
+    "api16-normal-c-useast1a.tiktokv.com",
+    "api31-normal-useast2a.tiktokv.com",
+)
+TIKTOK_APP_UA = ("com.ss.android.ugc.trill/260103 (Linux; U; Android 13; en_US; Pixel 7; "
+                 "Build/TD1A.220804.031;tt-ok/3.12.13.4-tiktok)")
+
+
+def parse_tiktok_aweme(item):
+    """Пост из мобильного API TikTok (aweme) -> словарь как у tikwm, или None, если в нём нет фото."""
+    if not isinstance(item, dict):
+        return None
+    images = []
+    for img in ((item.get("image_post_info") or {}).get("images") or []):
+        urls = [u for u in (((img or {}).get("display_image") or {}).get("url_list") or []) if u]
+        if urls:
+            images.append(next((u for u in urls if ".jpeg" in u or ".jpg" in u), urls[0]))
+    if not images:
+        return None
+    music = item.get("music") or {}
+    audio_urls = (music.get("play_url") or {}).get("url_list") or []
+    result = {"type": "images", "images": images, "video": None, "audio": audio_urls[0] if audio_urls else None}
+    if music.get("title"):
+        result["audio_title"] = music["title"]
+    if music.get("author"):
+        result["audio_author"] = music["author"]
+    return result
+
+
+def get_tiktok_mobile(url):
+    """Запасной способ для фото-каруселей: неофициальный мобильный API TikTok. Может не сработать
+    (TikTok его регулярно закрывает), поэтому любые сбои тихо дают None, а причина пишется в лог."""
+    m = re.search(r"/(?:photo|video)/(\d+)", urlparse(url).path)
+    if not m:
+        return None
+    aweme_id = m.group(1)
+    now = int(time.time())
+    params = {
+        "aweme_id": aweme_id, "version_name": "26.1.3", "version_code": "260103", "build_number": "26.1.3",
+        "manifest_version_code": "260103", "update_version_code": "260103",
+        "openudid": os.urandom(8).hex(), "uuid": "".join(str(b % 10) for b in os.urandom(16)),
+        "_rticket": now * 1000, "ts": now, "device_brand": "Google", "device_type": "Pixel 7",
+        "device_platform": "android", "resolution": "1080*2400", "dpi": 420, "os_version": "13", "os_api": "33",
+        "carrier_region": "US", "sys_region": "US", "region": "US", "app_name": "trill", "app_language": "en",
+        "language": "en", "timezone_name": "America/New_York", "timezone_offset": "-18000",
+        "channel": "googleplay", "ac": "wifi", "mcc_mnc": "310260", "is_my_cn": 0, "aid": "1180", "ssmix": "a",
+    }
+    for host in TIKTOK_APP_HOSTS:
+        try:
+            resp = requests.get(f"https://{host}/aweme/v1/feed/", params=params, timeout=HTTP_TIMEOUT,
+                                headers={"User-Agent": TIKTOK_APP_UA, "Accept": "application/json"})
+            payload = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            log.info("TikTok (мобильный API, %s): %s", host, e)
+            continue
+        items = payload.get("aweme_list") if isinstance(payload, dict) else None
+        item = next((i for i in (items or []) if isinstance(i, dict) and str(i.get("aweme_id")) == aweme_id), None)
+        data = parse_tiktok_aweme(item)
+        if data:
+            log.info("TikTok: фото получены через мобильный API (%s)", host)
+            return data
+        log.info("TikTok (мобильный API, %s): HTTP %s, постов %s, фото в посте нет",
+                 host, resp.status_code, len(items or []))
+    return None
 
 
 # --- Отправка статусов ---
