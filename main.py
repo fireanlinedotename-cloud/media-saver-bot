@@ -675,16 +675,56 @@ def get_tiktok_data(url):
     return get_tiktok_photos(candidates[0])
 
 
-def parse_tiktok_page(page):
-    """Достаёт фото-карусель из HTML страницы TikTok. Возвращает словарь как у tikwm или None,
-    если на странице нет фото (обычное видео оставляем yt-dlp)."""
+def tiktok_scope(page):
+    """Блок данных страницы TikTok (__DEFAULT_SCOPE__) или None."""
     m = re.search(r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', page or "", re.S)
     if not m:
         return None
     try:
         scope = json.loads(m.group(1))["__DEFAULT_SCOPE__"]
-        item = scope["webapp.video-detail"]["itemInfo"]["itemStruct"]
     except (ValueError, KeyError, TypeError):
+        return None
+    return scope if isinstance(scope, dict) else None
+
+
+def find_item_struct(scope):
+    """Ищет описание поста: сначала в привычном месте, потом в любом разделе страницы (TikTok иногда меняет названия)."""
+    for key, val in (scope or {}).items():
+        if not isinstance(val, dict):
+            continue
+        item = (val.get("itemInfo") or {}).get("itemStruct") if isinstance(val.get("itemInfo"), dict) else None
+        if isinstance(item, dict) and item:
+            return item
+    return None
+
+
+def describe_tiktok_page(page, resp):
+    """Короткая сводка о том, что пришло со страницы TikTok, для лога (без самих данных пользователя)."""
+    page = page or ""
+    scope = tiktok_scope(page)
+    parts = [f"HTTP {resp.status_code}", f"размер {len(page)}", f"итоговый адрес {urlparse(resp.url).path[:60]}"]
+    parts.append("блок данных есть" if scope is not None else "блока данных нет")
+    if scope is not None:
+        parts.append("разделы: " + ", ".join(sorted(scope)[:8]))
+        for key, val in scope.items():
+            if isinstance(val, dict) and "statusCode" in val:
+                parts.append(f"{key}.statusCode={val.get('statusCode')}")
+    low = page.lower()
+    for word in ("captcha", "verify", "access denied", "robot"):
+        if word in low:
+            parts.append(f"в тексте есть «{word}»")
+    title = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+    if title:
+        parts.append("title: " + re.sub(r"\s+", " ", title.group(1)).strip()[:80])
+    return "; ".join(parts)
+
+
+def parse_tiktok_page(page):
+    """Достаёт фото-карусель из HTML страницы TikTok. Возвращает словарь как у tikwm или None,
+    если на странице нет фото (обычное видео оставляем yt-dlp)."""
+    scope = tiktok_scope(page)
+    item = find_item_struct(scope)
+    if not item:
         return None
     images = []
     for img in ((item.get("imagePost") or {}).get("images") or []):
@@ -719,7 +759,7 @@ def get_tiktok_photos(url):
         return None
     data = parse_tiktok_page(resp.text)
     if not data:
-        log.info("TikTok: на странице (HTTP %s) нет фото-карусели", resp.status_code)
+        log.info("TikTok: на странице нет фото-карусели (%s)", describe_tiktok_page(resp.text, resp))
     return data
 
 
