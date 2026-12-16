@@ -89,6 +89,17 @@ TRIM_MAX_SECONDS = int(os.getenv("TRIM_MAX_SECONDS", "300"))           # сам�
 TRIM_SOURCE_MAX = 4 * 3600                                             # из роликов до 4 часов можно вырезать фрагмент
 TRIM_WAIT_SECONDS = 600                                                # сколько ждём, пока человек напишет диапазон
 HTTP_TIMEOUT = (5, 30)
+# Необязательный прокси (резидентный) только для запросов к TikTok: http://user:pass@host:port
+TIKTOK_PROXY = os.environ.get("TIKTOK_PROXY", "").strip()
+
+
+def tt_request(method, url, **kwargs):
+    """requests.<method> для запросов к TikTok: через TIKTOK_PROXY, если он задан."""
+    if TIKTOK_PROXY:
+        kwargs.setdefault("proxies", {"http": TIKTOK_PROXY, "https": TIKTOK_PROXY})
+    return getattr(requests, method)(url, **kwargs)
+
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -629,7 +640,7 @@ def get_tiktok_data(url):
     headers = {"User-Agent": USER_AGENT}
     candidates = [url]
     try:
-        resolved = requests.head(url, allow_redirects=True, timeout=HTTP_TIMEOUT, headers=headers).url
+        resolved = tt_request("head", url, allow_redirects=True, timeout=HTTP_TIMEOUT, headers=headers).url
         if resolved and resolved != url:
             candidates.insert(0, resolved)
     except requests.RequestException:
@@ -637,8 +648,8 @@ def get_tiktok_data(url):
 
     for candidate in candidates:
         try:
-            resp = requests.post(
-                "https://www.tikwm.com/api/",
+            resp = tt_request(
+                "post", "https://www.tikwm.com/api/",
                 data={"url": candidate, "hd": 1},
                 headers=headers,
                 timeout=HTTP_TIMEOUT,
@@ -760,8 +771,8 @@ def parse_tiktok_page(page):
 
 def get_tiktok_photos(url):
     try:
-        resp = requests.get(
-            url, timeout=HTTP_TIMEOUT, allow_redirects=True,
+        resp = tt_request(
+            "get", url, timeout=HTTP_TIMEOUT, allow_redirects=True,
             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
         )
     except requests.RequestException as e:
@@ -823,8 +834,8 @@ def get_tiktok_mobile(url):
     }
     for host in TIKTOK_APP_HOSTS:
         try:
-            resp = requests.get(f"https://{host}/aweme/v1/feed/", params=params, timeout=HTTP_TIMEOUT,
-                                headers={"User-Agent": TIKTOK_APP_UA, "Accept": "application/json"})
+            resp = tt_request("get", f"https://{host}/aweme/v1/feed/", params=params, timeout=HTTP_TIMEOUT,
+                              headers={"User-Agent": TIKTOK_APP_UA, "Accept": "application/json"})
             payload = resp.json()
         except (requests.RequestException, ValueError) as e:
             log.info("TikTok (мобильный API, %s): %s", host, e)
