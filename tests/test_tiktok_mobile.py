@@ -78,3 +78,19 @@ def test_video_failure_still_falls_back_to_ytdlp(monkeypatch):
 
 def test_message_exists_in_both_languages():
     assert "err_tiktok_photo" in MESSAGES["ru"] and "err_tiktok_photo" in MESSAGES["en"]
+
+
+def test_tt_request_uses_proxy_only_when_set(monkeypatch):
+    seen = {}
+
+    def fake_get(url, **kw):
+        seen["proxies"] = kw.get("proxies")
+        return "ok"
+
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    monkeypatch.setattr(main, "TIKTOK_PROXY", "")
+    assert main.tt_request("get", "https://x") == "ok"
+    assert seen["proxies"] is None
+    monkeypatch.setattr(main, "TIKTOK_PROXY", "http://u:p@h:1")
+    main.tt_request("get", "https://x")
+    assert seen["proxies"] == {"http": "http://u:p@h:1", "https": "http://u:p@h:1"}
