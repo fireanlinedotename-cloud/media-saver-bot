@@ -50,7 +50,9 @@ MESSAGES = {
             "(есть и 1080p, но он тяжёлый).\n"
             "✂️ Если файл больше 50 МБ (лимит Telegram), пришлю его несколькими частями в том же качестве.\n"
             "⚡ Если ты уже качал эту ссылку, повторно пришлю мгновенно.\n"
-            "📎 Можно прислать сразу несколько ссылок в одном сообщении (до {max_links}).\n\n"
+            "📎 Можно прислать сразу несколько ссылок в одном сообщении (до {max_links}).\n"
+            "🎞 Из видео можно сделать GIF (первые секунды).\n"
+            "🕘 /history: твои последние загрузки (видишь только ты).\n\n"
             "💡 <i>Совет:</i> меня можно вызывать прямо в любом чате: <code>@имя_бота ссылка</code>"
         ),
         "need_link": "Пожалуйста, отправь корректную ссылку на видео.",
@@ -92,6 +94,18 @@ MESSAGES = {
         "cmd_start": "🚀 Перезапустить бота",
         "cmd_help": "❓ Как пользоваться",
         "cmd_donate": "☕ Поддержать проект",
+        "btn_gif": "🎞 GIF",
+        "st_making_gif": "🎞 Делаю GIF...",
+        "err_gif_photos": "❌ GIF можно сделать только из видео, а в этой ссылке фото.",
+        "fail_gif": "❌ Не удалось сделать GIF.",
+        "kind_video": "🎬 видео", "kind_audio": "🎵 MP3", "kind_m4a": "🎧 M4A", "kind_gif": "🎞 GIF",
+        "history_title": "🕘 <b>Твои последние загрузки</b> (это видишь только ты):",
+        "history_empty": "Пока пусто: после первой загрузки здесь появится список.",
+        "history_foot": "Очистить список: /clear_history",
+        "history_cleared": "🧹 История очищена.",
+        "history_private": "🔒 История личная. Напиши мне эту команду в личные сообщения.",
+        "cmd_history": "🕘 Мои последние загрузки",
+        "cmd_clear_history": "🧹 Очистить мою историю",
     },
     "en": {
         "err_timeout": "⏱ Processing took too long. Try another link.",
@@ -143,7 +157,9 @@ MESSAGES = {
             "(1080p is available too, but it's heavy).\n"
             "✂️ If a file is over 50 MB (Telegram's limit), I'll send it in several parts in the same quality.\n"
             "⚡ If you've already downloaded a link, I'll resend it instantly.\n"
-            "📎 You can send several links in one message (up to {max_links}).\n\n"
+            "📎 You can send several links in one message (up to {max_links}).\n"
+            "🎞 You can turn a video into a GIF (the first seconds).\n"
+            "🕘 /history: your recent downloads (only you can see them).\n\n"
             "💡 <i>Tip:</i> you can call me in any chat: <code>@bot_name link</code>"
         ),
         "need_link": "Please send a valid link to a video.",
@@ -185,5 +201,17 @@ MESSAGES = {
         "cmd_start": "🚀 Restart the bot",
         "cmd_help": "❓ How to use",
         "cmd_donate": "☕ Support the project",
+        "btn_gif": "🎞 GIF",
+        "st_making_gif": "🎞 Making a GIF...",
+        "err_gif_photos": "❌ A GIF can only be made from a video, and this link is photos.",
+        "fail_gif": "❌ Could not make the GIF.",
+        "kind_video": "🎬 video", "kind_audio": "🎵 MP3", "kind_m4a": "🎧 M4A", "kind_gif": "🎞 GIF",
+        "history_title": "🕘 <b>Your recent downloads</b> (only you can see this):",
+        "history_empty": "Nothing here yet: the list appears after your first download.",
+        "history_foot": "Clear the list: /clear_history",
+        "history_cleared": "🧹 History cleared.",
+        "history_private": "🔒 History is private. Send me this command in a private chat.",
+        "cmd_history": "🕘 My recent downloads",
+        "cmd_clear_history": "🧹 Clear my history",
     },
 }
