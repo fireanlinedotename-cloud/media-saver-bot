@@ -13,8 +13,13 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS user_stats (user_id BIGINT PRIMARY KEY, requests BIGINT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS snake_scores (user_id BIGINT PRIMARY KEY, name TEXT NOT NULL,"
     " best INTEGER NOT NULL, updated BIGINT NOT NULL)",
+    # личная история загрузок: видна только самому человеку (см. /history)
+    "CREATE TABLE IF NOT EXISTS user_history (user_id BIGINT NOT NULL, url TEXT NOT NULL, kind TEXT NOT NULL,"
+    " ts BIGINT NOT NULL, PRIMARY KEY (user_id, url, kind))",
 )
 CACHE_TTL_DAYS = 90
+HISTORY_KEEP = 10          # сколько последних загрузок хранится на человека
+HISTORY_TTL_DAYS = 90
 
 
 class Store:
@@ -64,6 +69,7 @@ class Store:
         for sql in SCHEMA:
             self._run(sql)
         self._run("DELETE FROM file_cache WHERE updated < ?", (int(now) - CACHE_TTL_DAYS * 86400,))
+        self._run("DELETE FROM user_history WHERE ts < ?", (int(now) - HISTORY_TTL_DAYS * 86400,))
 
     # --- кэш file_id ---
     def cache_load(self, url, mode):
@@ -113,3 +119,25 @@ class Store:
     def score_of(self, user_id):
         rows = self._run("SELECT best FROM snake_scores WHERE user_id = ?", (user_id,), fetch=True)
         return int(rows[0][0]) if rows else 0
+
+    # --- личная история загрузок ---
+    def history_add(self, user_id, url, kind, now):
+        self._run(
+            "INSERT INTO user_history (user_id, url, kind, ts) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (user_id, url, kind) DO UPDATE SET ts = excluded.ts",
+            (user_id, url, kind, int(now)),
+        )
+        # оставляем только последние HISTORY_KEEP записей этого человека
+        self._run(
+            "DELETE FROM user_history WHERE user_id = ? AND ts < "
+            "(SELECT MIN(ts) FROM (SELECT ts FROM user_history WHERE user_id = ? ORDER BY ts DESC LIMIT ?) AS last_ones)",
+            (user_id, user_id, HISTORY_KEEP),
+        )
+
+    def history_list(self, user_id, n=HISTORY_KEEP):
+        rows = self._run("SELECT url, kind, ts FROM user_history WHERE user_id = ? ORDER BY ts DESC LIMIT ?",
+                         (user_id, n), fetch=True)
+        return [(str(u), str(k), int(t)) for u, k, t in rows] if rows else []
+
+    def history_clear(self, user_id):
+        self._run("DELETE FROM user_history WHERE user_id = ?", (user_id,))

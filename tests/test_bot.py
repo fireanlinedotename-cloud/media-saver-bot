@@ -65,7 +65,7 @@ def test_probe_lists_only_real_qualities(monkeypatch):
     text, markup = main.build_menu(r)
     assert "1080p" in text and "⚠️" in text and "&lt;b&gt;" in text and "1:02:05" in text
     data = [b.callback_data for row in markup.keyboard for b in row]
-    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio", "dl_m4a", "dl_trim"]
+    assert data == ["dl_q1080", "dl_q720", "dl_q480", "dl_q360", "dl_audio", "dl_m4a", "dl_trim", "dl_gif"]
 
 
 def test_probe_does_not_invent_1080(monkeypatch):
@@ -88,7 +88,7 @@ def test_probe_garbage_falls_back_to_default_menu(monkeypatch):
     monkeypatch.setattr(main, "run_cmd", lambda cmd, t: types.SimpleNamespace(stdout="not json", stderr="", returncode=1))
     assert main.probe_media("http://example.com/x") is None
     _, markup = main.build_menu(None)
-    assert [b.callback_data for row in markup.keyboard for b in row] == ["dl_video", "dl_audio"]
+    assert [b.callback_data for row in markup.keyboard for b in row] == ["dl_video", "dl_audio", "dl_gif"]
 
 
 def test_fetch_builds_format_selector(monkeypatch):
