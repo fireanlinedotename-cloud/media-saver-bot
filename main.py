@@ -89,6 +89,8 @@ TRIM_MAX_SECONDS = int(os.getenv("TRIM_MAX_SECONDS", "300"))           # сам�
 TRIM_SOURCE_MAX = 4 * 3600                                             # из роликов до 4 часов можно вырезать фрагмент
 TRIM_WAIT_SECONDS = 600                                                # сколько ждём, пока человек напишет диапазон
 HTTP_TIMEOUT = (5, 30)
+GIF_SECONDS = int(os.getenv("GIF_SECONDS", "10"))                      # сколько секунд видео берём в GIF
+GIF_WIDTH = 480                                                        # ширина GIF в пикселях (не больше)
 # Необязательный прокси (резидентный) только для запросов к TikTok: http://user:pass@host:port
 TIKTOK_PROXY = os.environ.get("TIKTOK_PROXY", "").strip()
 
@@ -208,6 +210,8 @@ def cache_mode(kind, height, section=None):
         return "audio"
     if kind == "dl_m4a":
         return "m4a"
+    if kind == "dl_gif":
+        return "gif"
     return f"v{height}_{section[0]}-{section[1]}" if section else f"v{height}"
 
 
@@ -236,6 +240,54 @@ def cache_drop(url, mode):
     with _cache_lock:
         _cache.pop((url, mode), None)
     store.bg(store.cache_delete, url, mode)
+
+
+# --- Личная история загрузок: видна только самому человеку (в личном чате), владельцу тоже не видна ---
+HISTORY_KEEP = storage.HISTORY_KEEP
+_history = OrderedDict()   # user_id -> [(url, kind, ts)], новые первыми; запасной вариант, если базы нет
+_history_lock = threading.Lock()
+_HISTORY_USERS_MAX = 5000
+KIND_LABELS = {"dl_video": "kind_video", "dl_audio": "kind_audio", "dl_m4a": "kind_m4a", "dl_gif": "kind_gif"}
+
+
+def history_add(user_id, url, kind):
+    if not user_id or kind not in KIND_LABELS:
+        return
+    now = time.time()
+    with _history_lock:
+        items = [i for i in _history.pop(user_id, []) if not (i[0] == url and i[1] == kind)]
+        items.insert(0, (url, kind, now))
+        _history[user_id] = items[:HISTORY_KEEP]
+        while len(_history) > _HISTORY_USERS_MAX:
+            _history.popitem(last=False)
+    store.bg(store.history_add, user_id, url, kind, now)
+
+
+def history_list(user_id):
+    rows = store.history_list(user_id) if store.enabled else []
+    if rows:
+        return rows
+    with _history_lock:
+        return list(_history.get(user_id, []))
+
+
+def history_clear(user_id):
+    with _history_lock:
+        _history.pop(user_id, None)
+    if store.enabled:
+        store.history_clear(user_id)
+
+
+def history_text(user_id):
+    rows = history_list(user_id)
+    if not rows:
+        return t("history_empty")
+    lines = [t("history_title"), ""]
+    for i, (url, kind, ts) in enumerate(rows, 1):
+        label = t(KIND_LABELS.get(kind, "kind_video"))
+        lines.append(f"{i}. {label} · {time.strftime('%d.%m', time.gmtime(ts))}\n{html.escape(url[:200])}")
+    lines += ["", t("history_foot")]
+    return "\n".join(lines)
 
 
 # --- Простая статистика (живёт до перезапуска сервиса) ---
@@ -943,12 +995,42 @@ def make_audio_thumb(workdir):
     return None
 
 
+def send_animation_file(chat_id, path):
+    """Отправляет GIF (в Telegram это беззвучное mp4) и возвращает file_id."""
+    def _send():
+        with open(path, "rb") as f:
+            return bot.send_animation(chat_id, f, timeout=300)
+    msg = with_flood_retry(_send)
+    anim = getattr(msg, "animation", None) or getattr(msg, "document", None)
+    return getattr(anim, "file_id", None)
+
+
+def make_gif(path, workdir):
+    """Первые GIF_SECONDS секунд видео -> маленькое беззвучное mp4, которое Telegram показывает как GIF."""
+    out = os.path.join(workdir, "gif.mp4")
+    proc = run_cmd(
+        ["ffmpeg", "-y", "-i", path, "-t", str(GIF_SECONDS), "-an",
+         "-vf", f"scale='trunc(min({GIF_WIDTH},iw)/2)*2':-2,fps=15",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-pix_fmt", "yuv420p",
+         "-movflags", "+faststart", out],
+        FFMPEG_TIMEOUT,
+    )
+    if proc.returncode != 0 or not os.path.exists(out):
+        log.error("ffmpeg (GIF) завершился с ошибкой: %s", (proc.stderr or "")[-1500:])
+        raise UserError("fail_gif")
+    if os.path.getsize(out) > MAX_UPLOAD_BYTES:
+        raise UserError("err_still_big")
+    return out
+
+
 def resend_cached(chat_id, items):
     """Отправляет уже загруженные ранее файлы по file_id. False, если не получилось."""
     try:
         for kind, file_id, caption in items:
             if kind == "audio":
                 with_flood_retry(lambda: bot.send_audio(chat_id, file_id))
+            elif kind == "animation":
+                with_flood_retry(lambda: bot.send_animation(chat_id, file_id))
             else:
                 with_flood_retry(lambda: bot.send_video(chat_id, file_id, caption=caption, supports_streaming=True))
             if len(items) > 1:
@@ -969,6 +1051,14 @@ def deliver_tiktok(chat_id, status, url, kind, workdir, height=None):
         return
 
     set_status(status, t("st_loading"))
+
+    if kind == "dl_gif":
+        if data["type"] == "images" or not data["video"]:
+            raise UserError("err_gif_photos")
+        path = download_file(data["video"], os.path.join(workdir, "video.mp4"), MAX_SOURCE_BYTES)
+        set_status(status, t("st_making_gif"))
+        send_animation_file(chat_id, make_gif(path, workdir))
+        return
 
     if kind in ("dl_audio", "dl_m4a"):
         if not data["audio"]:
@@ -1129,6 +1219,15 @@ def deliver_generic(chat_id, status, url, kind, workdir, height=None, dim="heigh
     on_progress = make_progress(status)
     mode = cache_mode(kind, height or TARGET_HEIGHT, section)
 
+    if kind == "dl_gif":
+        # качаем только первые секунды, а не весь ролик
+        path = download_video(workdir, url, deadline, 480, dim, on_progress, (0, GIF_SECONDS))
+        set_status(status, t("st_making_gif"))
+        file_id = send_animation_file(chat_id, make_gif(path, workdir))
+        if file_id:
+            cache_put(url, mode, [("animation", file_id, None)])
+        return
+
     if kind in ("dl_audio", "dl_m4a"):
         fmt, quality = ("m4a", "0") if kind == "dl_m4a" else ("mp3", "5")
         cmd = ytdlp_base_cmd(workdir) + PROGRESS_FLAGS + [
@@ -1190,10 +1289,7 @@ def send_id(message):
     bot.reply_to(message, t("id_text", id=message.from_user.id), parse_mode="HTML")
 
 
-@bot.message_handler(commands=["stats"])
-def send_stats(message):
-    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        return
+def stats_text():
     with _stats_lock:
         s = dict(_stats)
         top = _stats_hosts.most_common(5)
@@ -1218,7 +1314,107 @@ def send_stats(message):
         lines.append("Самые активные (ID: запросов): " + ", ".join(f"{u} ({n})" for u, n in users))
     if _banned:
         lines.append(f"Заблокировано: {len(_banned)}")
-    bot.reply_to(message, "\n".join(lines))
+    return "\n".join(lines)
+
+
+@bot.message_handler(commands=["stats"])
+def send_stats(message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        return
+    bot.reply_to(message, stats_text())
+
+
+@bot.message_handler(commands=["history", "clear_history"])
+def send_history(message):
+    """Личная история: только в личном чате, чтобы чужие ссылки не светились в группе."""
+    if is_banned(message.from_user):
+        return
+    set_lang(message.from_user)
+    if getattr(message.chat, "type", None) != "private":
+        bot.reply_to(message, t("history_private"))
+        return
+    cmd = (message.text or "").split()[0].split("@")[0].lower()
+    if cmd == "/clear_history":
+        history_clear(message.from_user.id)
+        bot.reply_to(message, t("history_cleared"))
+        return
+    bot.reply_to(message, history_text(message.from_user.id), parse_mode="HTML", disable_web_page_preview=True)
+
+
+# --- Панель владельца (/admin): статистика, топ людей и блокировки кнопками ---
+def _admin_back():
+    return InlineKeyboardButton("⬅️ Назад", callback_data="adm_home")
+
+
+def admin_screen(name):
+    """Текст и кнопки одного экрана панели."""
+    markup = InlineKeyboardMarkup()
+    if name == "stats":
+        markup.add(_admin_back())
+        return stats_text(), markup
+    if name == "banned":
+        for uid in sorted(_banned)[:20]:
+            markup.add(InlineKeyboardButton(f"✅ Разбанить {uid}", callback_data=f"adm_unban:{uid}"))
+        markup.add(_admin_back())
+        return ("🚫 Заблокированные:" if _banned else "Заблокированных нет."), markup
+    if name == "top":
+        users = store.stat_top(8) if store.enabled else []
+        if not users:
+            with _stats_lock:
+                users = _stats_users.most_common(8)
+        users = [(u, n) for u, n in users if u != ADMIN_ID]
+        for uid, n in users:
+            if uid in _banned:
+                markup.add(InlineKeyboardButton(f"✅ Разбанить {uid} ({n})", callback_data=f"adm_unban:{uid}"))
+            else:
+                markup.add(InlineKeyboardButton(f"🚫 Забанить {uid} ({n})", callback_data=f"adm_ban:{uid}"))
+        markup.add(_admin_back())
+        return ("👥 Самые активные (ID и число запросов). Нажми, чтобы заблокировать:" if users
+                else "Пока нет данных о людях."), markup
+    markup.add(InlineKeyboardButton("📊 Статистика", callback_data="adm_stats"),
+               InlineKeyboardButton("👥 Люди", callback_data="adm_top"))
+    markup.add(InlineKeyboardButton(f"🚫 Заблокированные ({len(_banned)})", callback_data="adm_banned"))
+    return "🛠 Панель владельца", markup
+
+
+@bot.message_handler(commands=["admin"])
+def admin_panel(message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        return
+    text, markup = admin_screen("home")
+    bot.reply_to(message, text, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("adm_"))
+def admin_callback(call):
+    if not ADMIN_ID or call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id)
+        return
+    action, _, arg = (call.data or "").partition(":")
+    screen = {"adm_home": "home", "adm_stats": "stats", "adm_top": "top", "adm_banned": "banned"}.get(action)
+    note = None
+    if action in ("adm_ban", "adm_unban") and arg.isdigit():
+        uid = int(arg)
+        if action == "adm_ban":
+            if uid == ADMIN_ID:
+                note = "Себя заблокировать нельзя."
+            else:
+                _banned.add(uid)
+                note = f"🚫 {uid} заблокирован до перезапуска (навсегда: BANNED_IDS на Render)."
+        else:
+            _banned.discard(uid)
+            note = f"✅ {uid} разблокирован."
+        screen = "top" if action == "adm_ban" else "banned"
+    if not screen:
+        bot.answer_callback_query(call.id)
+        return
+    text, markup = admin_screen(screen)
+    try:
+        bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id,
+                              reply_markup=markup)
+    except Exception as e:   # например, «сообщение не изменилось»
+        log.debug("Панель владельца: %s", e)
+    bot.answer_callback_query(call.id, note)
 
 
 @bot.message_handler(commands=["ban", "unban", "banned"])
@@ -1411,7 +1607,8 @@ def build_menu(info):
         markup.add(*buttons)
         markup.add(InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"),
                    InlineKeyboardButton(t("btn_m4a"), callback_data="dl_m4a"))
-        markup.add(InlineKeyboardButton(t("btn_trim"), callback_data="dl_trim"))
+        markup.add(InlineKeyboardButton(t("btn_trim"), callback_data="dl_trim"),
+                   InlineKeyboardButton(t("btn_gif"), callback_data="dl_gif"))
         lines.append("")
         lines.append(t("menu_split_note"))
         if any(h >= 1000 for h, _ in info["qualities"]):
@@ -1422,6 +1619,7 @@ def build_menu(info):
             InlineKeyboardButton(t("btn_video"), callback_data="dl_video"),
             InlineKeyboardButton(t("btn_mp3"), callback_data="dl_audio"),
         )
+        markup.add(InlineKeyboardButton(t("btn_gif"), callback_data="dl_gif"))
     return "\n".join(lines), markup
 
 
@@ -1592,7 +1790,7 @@ def show_menu(sent, url, lang=None):
 
 def _is_download_callback(call):
     data = call.data or ""
-    return data in ("dl_video", "dl_audio", "dl_m4a") or re.fullmatch(r"dl_q\d{3,4}", data) is not None
+    return data in ("dl_video", "dl_audio", "dl_m4a", "dl_gif") or re.fullmatch(r"dl_q\d{3,4}", data) is not None
 
 
 @bot.callback_query_handler(func=_is_download_callback)
@@ -1619,6 +1817,8 @@ def process_download(call):
         kind, height = "dl_audio", None
     elif call.data == "dl_m4a":
         kind, height = "dl_m4a", None
+    elif call.data == "dl_gif":
+        kind, height = "dl_gif", None
     elif call.data == "dl_video":
         kind, height = "dl_video", TARGET_HEIGHT
     else:
@@ -1644,6 +1844,7 @@ def process_download(call):
             if resend_cached(chat_id, cached):
                 stat_inc("cache_hits")
                 stat_inc("ok")
+                history_add(user_id, url, kind)
                 return
             cache_drop(url, mode)
             stat_inc("requests")  # уйдёт в обычную очередь ниже
@@ -1736,6 +1937,7 @@ def run_job(job):
 
         stat_inc("ok")
         track_result(None, url)
+        history_add(job.get("user_id"), url, kind)
         delete_status(status)
     except UserError as e:
         stat_inc("errors")
@@ -1848,7 +2050,7 @@ def handle_sigterm(signum, frame):
 def setup_commands():
     try:
         for lang, code in (("ru", None), ("en", "en")):   # без кода — по умолчанию (русский)
-            commands = [BotCommand(c, t(f"cmd_{c}", lang)) for c in ("start", "help", "donate")]
+            commands = [BotCommand(c, t(f"cmd_{c}", lang)) for c in ("start", "help", "donate", "history", "clear_history")]
             bot.set_my_commands(commands, language_code=code) if code else bot.set_my_commands(commands)
     except Exception:
         log.exception("Не удалось установить команды бота")
